@@ -1,0 +1,127 @@
+package com.github.griselda4774.videocuteditor.export
+
+import android.content.Context
+import android.net.Uri
+import com.github.griselda4774.videocuteditor.model.VideoCut
+import com.github.griselda4774.videocuteditor.model.VideoTransitionSettings
+import com.github.griselda4774.videocuteditor.storage.AndroidVideoMetadataReader
+import com.github.griselda4774.videocuteditor.storage.DiskSpaceChecker
+import com.github.griselda4774.videocuteditor.storage.StatFsDiskSpaceChecker
+import com.github.griselda4774.videocuteditor.storage.VideoCutFileManager
+import com.github.griselda4774.videocuteditor.storage.VideoMetadataReader
+import com.github.griselda4774.videocuteditor.validation.VideoCutValidator
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+import kotlin.math.min
+
+/**
+ * Public entry point for exporting selected [VideoCut] ranges into a single MP4 file
+ * with optional transitions and audio crossfades.
+ */
+class VideoCutExporter(
+    context: Context,
+    private val metadataReader: VideoMetadataReader = AndroidVideoMetadataReader(context.applicationContext),
+    diskSpaceChecker: DiskSpaceChecker = StatFsDiskSpaceChecker(),
+) {
+    sealed class ExportException(message: String) : IOException(message) {
+        class MissingVideoTrack : ExportException("The source video doesn't contain a video track.")
+        class NoOutputContent : ExportException("Add at least one valid cut before exporting.")
+    }
+
+    private val appContext = context.applicationContext
+    private val merger = VideoMerger(appContext, diskSpaceChecker)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var exportJob: Job? = null
+
+    fun cancel() {
+        exportJob?.cancel()
+        merger.cancelMerge()
+        exportJob = null
+    }
+
+    fun export(
+        sourceUri: Uri,
+        cuts: List<VideoCut>,
+        outputFile: File,
+        onProgress: (Float) -> Unit,
+        onComplete: (Result<File>) -> Unit,
+    ) {
+        export(
+            sourceUri = sourceUri,
+            cuts = cuts,
+            transitionSettings = VideoTransitionSettings(),
+            outputFile = outputFile,
+            onProgress = onProgress,
+            onComplete = onComplete,
+        )
+    }
+
+    fun export(
+        sourceUri: Uri,
+        cuts: List<VideoCut>,
+        transitionSettings: VideoTransitionSettings,
+        outputFile: File,
+        onProgress: (Float) -> Unit,
+        onComplete: (Result<File>) -> Unit,
+    ) {
+        cancel()
+        exportJob = scope.launch {
+            try {
+                onProgress(0f)
+                val metadata = withContext(Dispatchers.IO) { metadataReader.read(sourceUri) }
+                val selectedCuts = VideoCutValidator.clampedCuts(cuts, metadata.durationSec)
+                if (selectedCuts.isEmpty()) {
+                    throw ExportException.NoOutputContent()
+                }
+                if (!metadata.hasVideo) {
+                    throw ExportException.MissingVideoTrack()
+                }
+
+                val estimatedBytes = estimateOutputBytes(
+                    sourceBytes = metadata.fileSizeBytes,
+                    sourceDurationSec = metadata.durationSec,
+                    cuts = selectedCuts,
+                )
+
+                val exportedFile = merger.mergeClips(
+                    sourceUri = sourceUri,
+                    cuts = selectedCuts,
+                    metadata = metadata,
+                    outputFile = outputFile,
+                    transitionSettings = transitionSettings,
+                    estimatedOutputBytes = estimatedBytes,
+                    onProgress = onProgress,
+                )
+
+                onProgress(1f)
+                onComplete(Result.success(exportedFile))
+            } catch (cancelled: CancellationException) {
+                VideoCutFileManager.remove(appContext, outputFile)
+                onComplete(Result.failure(cancelled))
+            } catch (error: Throwable) {
+                VideoCutFileManager.remove(appContext, outputFile)
+                onComplete(Result.failure(error))
+            } finally {
+                exportJob = null
+            }
+        }
+    }
+
+    private fun estimateOutputBytes(
+        sourceBytes: Long,
+        sourceDurationSec: Double,
+        cuts: List<VideoCut>,
+    ): Long {
+        if (sourceBytes <= 0L || sourceDurationSec <= 0.0) return 0L
+        val keptDuration = cuts.sumOf { it.duration }
+        val fraction = min(1.0, keptDuration / sourceDurationSec)
+        return (sourceBytes * fraction).toLong()
+    }
+}

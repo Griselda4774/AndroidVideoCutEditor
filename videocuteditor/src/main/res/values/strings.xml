@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="vce_title_cut_highlights">Cut Highlights</string>
+    <string name="vce_action_cancel">Cancel</string>
+    <string name="vce_action_done_format">Done (%1$d)</string>
+    <string name="vce_action_add_cut">Add Cut</string>
+    <string name="vce_action_cancel_export">Cancel Export</string>
+    <string name="vce_action_cancel_preview">Cancel Preview</string>
+    <string name="vce_action_delete">Delete</string>
+    <string name="vce_action_ok">OK</string>
+    <string name="vce_action_close">Close</string>
+
+    <string name="vce_preparing_preview">Preparing Preview…</string>
+    <string name="vce_cd_play_pause">Play or pause video</string>
+    <string name="vce_cd_preview_all">Preview all cuts</string>
+    <string name="vce_cd_close_preview">Close preview</string>
+
+    <string name="vce_alert_video_too_short_title">Video Too Short</string>
+    <string name="vce_alert_video_too_short_message">A cut must be at least 3 seconds long.</string>
+    <string name="vce_alert_nothing_to_preview_title">Nothing to Preview</string>
+    <string name="vce_alert_nothing_to_preview_message">Add at least one valid cut first.</string>
+    <string name="vce_alert_preview_error_title">Preview Error</string>
+    <string name="vce_alert_preview_error_fallback">Unable to play this preview.</string>
+    <string name="vce_alert_export_error_title">Export Error</string>
+    <string name="vce_alert_save_error_title">Save Error</string>
+    <string name="vce_alert_saved_title">Saved</string>
+    <string name="vce_alert_saved_message">The highlight video was saved to your Gallery.</string>
+    <string name="vce_permission_denied_save">Storage access was denied. Grant permission to save the highlight video to your Gallery.</string>
+</resources>
