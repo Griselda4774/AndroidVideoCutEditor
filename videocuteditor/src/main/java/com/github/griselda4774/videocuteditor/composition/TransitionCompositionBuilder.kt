@@ -18,6 +18,8 @@ import com.github.griselda4774.videocuteditor.model.VideoCut
 import com.github.griselda4774.videocuteditor.model.VideoTransition
 import com.github.griselda4774.videocuteditor.model.VideoTransitionSettings
 import com.github.griselda4774.videocuteditor.storage.VideoMetadata
+import kotlin.math.max
+import kotlin.math.roundToLong
 
 /**
  * Result of building a Media3 [Composition] shared by both real-time preview and MP4 export.
@@ -46,18 +48,40 @@ internal object TransitionCompositionBuilder {
 
         val schedule = TransitionScheduleCalculator.build(cuts, settings)
         val useTwoTracks = settings.transition != VideoTransition.NONE && schedule.clips.size > 1
+        val sourceDurationUs = (metadata.durationSec * MICROS_PER_SECOND).roundToLong()
 
         val sequences = if (useTwoTracks) {
             listOf(
-                buildTrackSequence(sourceUri, schedule, trackIndex = 0, hasAudio = metadata.hasAudio),
-                buildTrackSequence(sourceUri, schedule, trackIndex = 1, hasAudio = metadata.hasAudio),
+                buildTrackSequence(
+                    sourceUri = sourceUri,
+                    schedule = schedule,
+                    trackIndex = 0,
+                    hasAudio = metadata.hasAudio,
+                    sourceDurationUs = sourceDurationUs,
+                ),
+                buildTrackSequence(
+                    sourceUri = sourceUri,
+                    schedule = schedule,
+                    trackIndex = 1,
+                    hasAudio = metadata.hasAudio,
+                    sourceDurationUs = sourceDurationUs,
+                ),
             )
         } else {
-            listOf(buildSingleSequence(sourceUri, schedule, hasAudio = metadata.hasAudio))
+            listOf(
+                buildSingleSequence(
+                    sourceUri = sourceUri,
+                    schedule = schedule,
+                    hasAudio = metadata.hasAudio,
+                    sourceDurationUs = sourceDurationUs,
+                )
+            )
         }
 
         val compositionBuilder = Composition.Builder(sequences)
         if (useTwoTracks) {
+            // DefaultVideoCompositor requires uniform SDR ColorInfo across video and gap tracks.
+            compositionBuilder.setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
             compositionBuilder.setVideoCompositorSettings(
                 TransitionVideoCompositorSettings(
                     schedule = schedule,
@@ -77,10 +101,19 @@ internal object TransitionCompositionBuilder {
         sourceUri: Uri,
         schedule: TransitionSchedule,
         hasAudio: Boolean,
+        sourceDurationUs: Long,
     ): EditedMediaItemSequence {
         val builder = EditedMediaItemSequence.Builder()
         for (clip in schedule.clips) {
-            builder.addItem(makeEditedMediaItem(sourceUri, clip, VideoTransition.NONE, hasAudio))
+            builder.addItem(
+                makeEditedMediaItem(
+                    sourceUri = sourceUri,
+                    clip = clip,
+                    transition = VideoTransition.NONE,
+                    hasAudio = hasAudio,
+                    sourceDurationUs = sourceDurationUs,
+                )
+            )
         }
         return builder.build()
     }
@@ -90,11 +123,11 @@ internal object TransitionCompositionBuilder {
         schedule: TransitionSchedule,
         trackIndex: Int,
         hasAudio: Boolean,
+        sourceDurationUs: Long,
     ): EditedMediaItemSequence {
         val builder = EditedMediaItemSequence.Builder()
-            .experimentalSetForceVideoTrack(true)
         if (hasAudio) {
-            // Keep silent gaps aligned with the primary audio track.
+            // Keep silent gap fillers aligned with the audio graph during export.
             builder.experimentalSetForceAudioTrack(true)
         }
 
@@ -103,17 +136,63 @@ internal object TransitionCompositionBuilder {
         for (clip in trackClips) {
             val gapUs = clip.timelineStartUs - cursorUs
             if (gapUs > 0L) {
-                builder.addGap(gapUs)
+                appendSilentVideoGap(builder, sourceUri, gapUs, sourceDurationUs, hasAudio)
             }
-            builder.addItem(makeEditedMediaItem(sourceUri, clip, schedule.transition, hasAudio))
+            builder.addItem(
+                makeEditedMediaItem(
+                    sourceUri = sourceUri,
+                    clip = clip,
+                    transition = schedule.transition,
+                    hasAudio = hasAudio,
+                    sourceDurationUs = sourceDurationUs,
+                )
+            )
             cursorUs = clip.timelineEndUs
         }
 
         val trailingGapUs = schedule.totalDurationUs - cursorUs
         if (trailingGapUs > 0L) {
-            builder.addGap(trailingGapUs)
+            appendSilentVideoGap(builder, sourceUri, trailingGapUs, sourceDurationUs, hasAudio)
         }
         return builder.build()
+    }
+
+    /**
+     * Fills inactive track intervals with silent video slices from [sourceUri] instead of
+     * `addGap()`, ensuring DefaultVideoCompositor always receives matching-format frames on
+     * both tracks in both CompositionPlayer and Transformer while rendering them at alpha 0.
+     */
+    private fun appendSilentVideoGap(
+        builder: EditedMediaItemSequence.Builder,
+        sourceUri: Uri,
+        totalGapUs: Long,
+        sourceDurationUs: Long,
+        hasAudio: Boolean,
+    ) {
+        val safeSourceDurationUs = sourceDurationUs.coerceAtLeast(1L)
+        var remainingUs = totalGapUs
+        while (remainingUs > 0L) {
+            val chunkUs = remainingUs.coerceAtMost(safeSourceDurationUs)
+            val mediaItem = MediaItem.Builder()
+                .setUri(sourceUri)
+                .setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionUs(0L)
+                        .setEndPositionUs(chunkUs)
+                        .build()
+                )
+                .build()
+
+            val audioProcessors = if (hasAudio) listOf(MuteAudioProcessor()) else emptyList()
+            builder.addItem(
+                EditedMediaItem.Builder(mediaItem)
+                    .setDurationUs(safeSourceDurationUs)
+                    .setRemoveAudio(!hasAudio)
+                    .setEffects(Effects(audioProcessors, emptyList()))
+                    .build()
+            )
+            remainingUs -= chunkUs
+        }
     }
 
     private fun makeEditedMediaItem(
@@ -121,6 +200,7 @@ internal object TransitionCompositionBuilder {
         clip: ScheduledClip,
         transition: VideoTransition,
         hasAudio: Boolean,
+        sourceDurationUs: Long,
     ): EditedMediaItem {
         val mediaItem = MediaItem.Builder()
             .setUri(sourceUri)
@@ -146,7 +226,11 @@ internal object TransitionCompositionBuilder {
             videoEffects += WipeGlEffect(clip = clip, transition = transition)
         }
 
+        // CompositionPlayer requires durationUs >= clippingConfiguration.endPositionUs upfront.
+        val itemDurationUs = max(sourceDurationUs, clip.sourceEndUs).coerceAtLeast(1L)
+
         return EditedMediaItem.Builder(mediaItem)
+            .setDurationUs(itemDurationUs)
             .setRemoveAudio(!hasAudio)
             .setEffects(Effects(audioProcessors, videoEffects))
             .build()
@@ -156,6 +240,8 @@ internal object TransitionCompositionBuilder {
         val clamped = size.coerceAtLeast(2)
         return if (clamped % 2 == 0) clamped else clamped + 1
     }
+
+    private const val MICROS_PER_SECOND = 1_000_000.0
 }
 
 @OptIn(UnstableApi::class)
@@ -166,9 +252,10 @@ private class TransitionVideoCompositorSettings(
 ) : VideoCompositorSettings {
 
     override fun getOutputSize(inputSizes: List<Size>): Size {
-        val primary = inputSizes.firstOrNull()
-        val width = ensureEven(primary?.width ?: fallbackWidth)
-        val height = ensureEven(primary?.height ?: fallbackHeight)
+        // Ignore 1x1 placeholder frames produced by video gap items.
+        val valid = inputSizes.firstOrNull { it.width > 1 && it.height > 1 }
+        val width = ensureEven(valid?.width ?: fallbackWidth)
+        val height = ensureEven(valid?.height ?: fallbackHeight)
         return Size(width, height)
     }
 
@@ -178,13 +265,15 @@ private class TransitionVideoCompositorSettings(
             trackIndex = inputId,
             presentationTimeUs = presentationTimeUs,
         )
-        // NDC spans [-1, +1] (width 2.0), so shifting by one full frame width equals 2.0 in NDC.
-        val anchorX = state.translationXFraction * 2f
+        val (backgroundAnchorX, overlayAnchorX) = TransitionFrameCalculator.computeOverlayAnchors(
+            translationXFraction = state.translationXFraction,
+            scale = state.scale,
+        )
         return StaticOverlaySettings.Builder()
-            .setAlphaScale(state.alpha)
+            .setAlphaScale(state.alpha.coerceAtLeast(0f))
             .setScale(state.scale, state.scale)
-            .setOverlayFrameAnchor(0f, 0f)
-            .setBackgroundFrameAnchor(anchorX, 0f)
+            .setOverlayFrameAnchor(overlayAnchorX, 0f)
+            .setBackgroundFrameAnchor(backgroundAnchorX, 0f)
             .build()
     }
 

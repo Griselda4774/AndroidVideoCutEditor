@@ -65,6 +65,22 @@ object TransitionFrameCalculator {
         }
     }
 
+    /**
+     * Splits an NDC horizontal shift ([-2, +2]) across Media3's background and overlay anchors so
+     * both values stay strictly within [-1f, 1f] while achieving `bgX - overlayX * scale == shift`.
+     */
+    fun computeOverlayAnchors(
+        translationXFraction: Float,
+        scale: Float,
+    ): Pair<Float, Float> {
+        val ndcShiftX = translationXFraction * 2f
+        val safeScale = scale.coerceAtLeast(0.01f)
+        val divisor = 1f + safeScale
+        val backgroundAnchorX = (ndcShiftX / divisor).coerceIn(-1f, 1f)
+        val overlayAnchorX = (-ndcShiftX / divisor).coerceIn(-1f, 1f)
+        return backgroundAnchorX to overlayAnchorX
+    }
+
     /** Evaluates Wipe shader crop bounds in clip-local coordinates for a single clip. */
     fun evaluateClipWipeBounds(
         clip: ScheduledClip,
