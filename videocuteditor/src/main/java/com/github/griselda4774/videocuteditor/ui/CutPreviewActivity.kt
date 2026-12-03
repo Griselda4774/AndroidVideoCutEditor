@@ -2,81 +2,176 @@ package com.github.griselda4774.videocuteditor.ui
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Rect
 import android.os.Bundle
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
+import android.widget.SeekBar
 import androidx.activity.enableEdgeToEdge
-import androidx.annotation.OptIn
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updateLayoutParams
+import androidx.core.view.updatePadding
 import androidx.databinding.DataBindingUtil
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.transformer.CompositionPlayer
 import com.github.griselda4774.videocuteditor.R
+import com.github.griselda4774.videocuteditor.composition.TransitionFrameState
 import com.github.griselda4774.videocuteditor.databinding.ActivityCutPreviewBinding
+import com.github.griselda4774.videocuteditor.validation.VideoCutFormatting
+import kotlin.math.roundToInt
 
 /**
- * Full-screen composition preview player using Media3 [CompositionPlayer],
- * matching iOS's instant render-free preview flow.
+ * Immutable UI state bound to `activity_cut_preview.xml` via Data Binding.
  */
-@OptIn(UnstableApi::class)
+data class CutPreviewUiState(
+    val isPlaying: Boolean = false,
+    val currentTimeText: String = "00:00",
+    val totalTimeText: String = "00:00",
+    val progressScaled: Int = 0,
+)
+
+/**
+ * Full-screen real-time composition preview player rendering all 7 transitions and audio
+ * crossfades without an intermediate render-to-file export step.
+ */
 class CutPreviewActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityCutPreviewBinding
-    private var compositionPlayer: CompositionPlayer? = null
-    private var errorDialogShown = false
+    private var controller: TransitionPreviewController? = null
+    private var totalDurationUs: Long = 0L
+    private var isUserScrubbing: Boolean = false
+    private var errorDialogShown: Boolean = false
+    private val wipeClipRect = Rect()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         binding = DataBindingUtil.setContentView(this, R.layout.activity_cut_preview)
+        binding.uiState = CutPreviewUiState()
         binding.onClose = View.OnClickListener { finish() }
+        binding.onTogglePlayPause = View.OnClickListener { controller?.togglePlayPause() }
 
         applyEdgeToEdgeInsets()
 
         val token = intent.getStringExtra(EXTRA_PREVIEW_TOKEN)
-        val built = token?.let { PreviewCompositionCache.find(it) }
-        if (built == null) {
+        val session = token?.let { PreviewCompositionCache.find(it) }
+        if (session == null) {
             showPreviewError(getString(R.string.vce_alert_preview_error_fallback))
             return
         }
 
-        val player = CompositionPlayer.Builder(this).build().apply {
-            addListener(object : Player.Listener {
-                override fun onPlayerError(error: PlaybackException) {
-                    val message = error.localizedMessage
-                        ?: getString(R.string.vce_alert_preview_error_fallback)
-                    showPreviewError(message)
-                }
-            })
-            setComposition(built.composition)
-            prepare()
-            playWhenReady = true
-        }
+        totalDurationUs = session.schedule.totalDurationUs.coerceAtLeast(1L)
+        // Non-opaque TextureViews are required for clean GPU alpha blending across overlapping tracks.
+        binding.surfaceTrack0.isOpaque = false
+        binding.surfaceTrack1.isOpaque = false
+        applyStageAspectRatio(session.metadata.displayWidth, session.metadata.displayHeight)
+        setupSeekBar()
 
-        compositionPlayer = player
-        binding.previewPlayerView.player = player
+        controller = TransitionPreviewController(
+            context = this,
+            session = session,
+            surfaceTrack0 = binding.surfaceTrack0,
+            surfaceTrack1 = binding.surfaceTrack1,
+            onVisualUpdate = { update -> renderFrameUpdate(update) },
+            onError = { message -> showPreviewError(message) },
+        ).also { it.play() }
     }
 
     override fun onPause() {
         super.onPause()
-        compositionPlayer?.pause()
+        controller?.pause()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        binding.previewPlayerView.player = null
-        compositionPlayer?.release()
-        compositionPlayer = null
+        controller?.release()
+        controller = null
+    }
+
+    private fun applyStageAspectRatio(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val lp = binding.previewStage.layoutParams as? ConstraintLayout.LayoutParams ?: return
+        lp.dimensionRatio = "$width:$height"
+        binding.previewStage.layoutParams = lp
+    }
+
+    private fun setupSeekBar() {
+        binding.previewSeekBar.setOnSeekBarChangeListener(
+            object : SeekBar.OnSeekBarChangeListener {
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    isUserScrubbing = true
+                    controller?.beginScrub()
+                }
+
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val targetUs = ((progress / 1000.0) * totalDurationUs).toLong()
+                    controller?.scrubTo(targetUs)
+                }
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    isUserScrubbing = false
+                    controller?.endScrub()
+                }
+            }
+        )
+    }
+
+    private fun renderFrameUpdate(update: PreviewVisualUpdate) {
+        val stageWidth = binding.previewStage.width.toFloat()
+        val stageHeight = binding.previewStage.height
+        applySurfaceState(binding.surfaceTrack0, update.track0State, stageWidth, stageHeight)
+        applySurfaceState(binding.surfaceTrack1, update.track1State, stageWidth, stageHeight)
+
+        val progress = if (update.totalDurationUs > 0L) {
+            ((update.timelineUs.toDouble() / update.totalDurationUs.toDouble()) * 1000.0)
+                .roundToInt()
+                .coerceIn(0, 1000)
+        } else {
+            0
+        }
+
+        binding.uiState = CutPreviewUiState(
+            isPlaying = update.isPlaying,
+            currentTimeText = VideoCutFormatting.shortTime(update.timelineUs / 1_000_000.0),
+            totalTimeText = VideoCutFormatting.shortTime(update.totalDurationUs / 1_000_000.0),
+            progressScaled = if (isUserScrubbing) binding.previewSeekBar.progress else progress,
+        )
+        binding.executePendingBindings()
+    }
+
+    private fun applySurfaceState(
+        surface: TextureView,
+        state: TransitionFrameState,
+        stageWidth: Float,
+        stageHeight: Int,
+    ) {
+        surface.alpha = state.alpha.coerceIn(0f, 1f)
+        surface.scaleX = state.scale
+        surface.scaleY = state.scale
+        surface.translationX = state.translationXFraction * stageWidth
+
+        val hasWipeCrop = state.wipeMinX > 0f || state.wipeMaxX < 1f
+        if (hasWipeCrop && stageWidth > 0f && stageHeight > 0) {
+            wipeClipRect.set(
+                (state.wipeMinX * stageWidth).roundToInt().coerceIn(0, stageWidth.roundToInt()),
+                0,
+                (state.wipeMaxX * stageWidth).roundToInt().coerceIn(0, stageWidth.roundToInt()),
+                stageHeight,
+            )
+            surface.clipBounds = wipeClipRect
+        } else if (surface.clipBounds != null) {
+            surface.clipBounds = null
+        }
     }
 
     private fun applyEdgeToEdgeInsets() {
-        val baseMargin = (16f * resources.displayMetrics.density).toInt()
+        val baseMargin = (16f * resources.displayMetrics.density).roundToInt()
+        val baseVerticalPad = (12f * resources.displayMetrics.density).roundToInt()
+        val baseHorizontalPad = (16f * resources.displayMetrics.density).roundToInt()
         ViewCompat.setOnApplyWindowInsetsListener(binding.previewRoot) { _, insets ->
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
@@ -85,6 +180,12 @@ class CutPreviewActivity : AppCompatActivity() {
                 topMargin = bars.top + baseMargin
                 marginStart = bars.left + baseMargin
             }
+            binding.previewControlsBar.updatePadding(
+                left = bars.left + baseHorizontalPad,
+                top = baseVerticalPad,
+                right = bars.right + baseHorizontalPad,
+                bottom = bars.bottom + baseVerticalPad,
+            )
             insets
         }
     }

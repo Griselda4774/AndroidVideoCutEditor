@@ -4,10 +4,8 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.github.griselda4774.videocuteditor.model.VideoCut
 import com.github.griselda4774.videocuteditor.storage.AndroidVideoMetadataReader
 import com.github.griselda4774.videocuteditor.storage.VideoCutFileManager
-import com.github.griselda4774.videocuteditor.validation.VideoCutValidator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,18 +45,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     val uri = Uri.fromFile(tempFile)
                     val metadata = metadataReader.read(uri)
-                    val cuts = generateDemoCuts(metadata.durationSec)
-                    Triple(uri, cuts, tempFile.name)
+                    require(metadata.durationSec.isFinite() && metadata.durationSec > 0.0) {
+                        "Unable to read the selected video"
+                    }
+                    uri to tempFile.name
                 }
             }
 
             result.fold(
-                onSuccess = { (uri, cuts, fileName) ->
+                onSuccess = { (uri, fileName) ->
                     _uiState.update {
                         it.copy(
                             selectedVideoUri = uri,
-                            demoCuts = cuts,
-                            statusText = "Selected: $fileName\nCuts: ${cuts.size}",
+                            demoCuts = emptyList(),
+                            statusText = "Selected: $fileName",
                         )
                     }
                 },
@@ -105,17 +105,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     require(metadata.durationSec.isFinite() && metadata.durationSec > 0.0) {
                         "Sample video duration is invalid."
                     }
-                    uri to generateDemoCuts(metadata.durationSec)
+                    uri
                 }
             }
 
             result.fold(
-                onSuccess = { (uri, cuts) ->
+                onSuccess = { uri ->
                     _uiState.update {
                         it.copy(
                             selectedVideoUri = uri,
-                            demoCuts = cuts,
-                            statusText = "Default: $BUNDLED_SAMPLE_NAME\nCuts: ${cuts.size}",
+                            demoCuts = emptyList(),
+                            statusText = "Default: $BUNDLED_SAMPLE_NAME",
                         )
                     }
                 },
@@ -128,17 +128,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 },
             )
         }
-    }
-
-    private fun generateDemoCuts(durationSec: Double): List<VideoCut> {
-        val candidates = listOf(
-            VideoCut(3.0, 8.0),
-            VideoCut(14.0, 20.0),
-            VideoCut(27.0, 34.0),
-            VideoCut(43.0, 50.0),
-            VideoCut(61.0, 69.0),
-        )
-        return VideoCutValidator.normalizedCuts(candidates, durationSec)
     }
 
     companion object {

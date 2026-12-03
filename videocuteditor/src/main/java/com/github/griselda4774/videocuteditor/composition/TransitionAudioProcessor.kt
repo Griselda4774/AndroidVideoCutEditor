@@ -109,3 +109,30 @@ internal class TransitionAudioProcessor(
         return gain
     }
 }
+
+/**
+ * Silences PCM audio samples on inactive gap filler clips so they never leak audio in preview.
+ */
+@OptIn(UnstableApi::class)
+internal class MuteAudioProcessor : BaseAudioProcessor() {
+
+    override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
+        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT &&
+            inputAudioFormat.encoding != C.ENCODING_PCM_FLOAT
+        ) {
+            throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
+        }
+        return inputAudioFormat
+    }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val remaining = inputBuffer.remaining()
+        if (remaining == 0) return
+        val outputBuffer = replaceOutputBuffer(remaining)
+        for (i in 0 until remaining) {
+            outputBuffer.put(0)
+        }
+        inputBuffer.position(inputBuffer.limit())
+        outputBuffer.flip()
+    }
+}

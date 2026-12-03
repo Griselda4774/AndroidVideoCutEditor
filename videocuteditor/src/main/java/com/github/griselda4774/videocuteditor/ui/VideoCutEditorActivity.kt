@@ -33,7 +33,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.github.griselda4774.videocuteditor.R
-import com.github.griselda4774.videocuteditor.composition.TransitionCompositionBuilder
+import com.github.griselda4774.videocuteditor.composition.TransitionScheduleCalculator
 import com.github.griselda4774.videocuteditor.databinding.ActivityVideoCutEditorBinding
 import com.github.griselda4774.videocuteditor.export.VideoCutExporter
 import com.github.griselda4774.videocuteditor.model.VideoCut
@@ -310,16 +310,18 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
 
         previewJob = lifecycleScope.launch {
             try {
-                val built = withContext(Dispatchers.Default) {
-                    TransitionCompositionBuilder.build(
+                val session = withContext(Dispatchers.Default) {
+                    val schedule = TransitionScheduleCalculator.build(selectedCuts, settings)
+                    PreviewSession(
                         sourceUri = videoUri,
                         cuts = selectedCuts,
                         settings = settings,
                         metadata = metadata,
+                        schedule = schedule,
                     )
                 }
                 if (!canPresentPreview(requestId)) return@launch
-                val token = PreviewCompositionCache.put(cacheKey, built)
+                val token = PreviewCompositionCache.put(cacheKey, session)
                 finishPreviewPreparation(requestId)
                 startActivity(CutPreviewActivity.createIntent(this@VideoCutEditorActivity, token))
             } catch (cancelled: CancellationException) {

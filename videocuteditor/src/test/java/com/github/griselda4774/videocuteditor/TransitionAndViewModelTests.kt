@@ -120,4 +120,33 @@ class TransitionAndViewModelTests {
         assertTrue(vm.deleteCut(1))
         assertNull(vm.selectedCutIndex)
     }
+
+    @Test
+    fun overlayAnchorsStayWithinMedia3BoundsForAllTransitions() {
+        val cuts = listOf(VideoCut(0.0, 5.0), VideoCut(10.0, 15.0))
+        for (transition in VideoTransition.entries) {
+            val schedule = TransitionScheduleCalculator.build(
+                cuts,
+                VideoTransitionSettings.create(transition, 1.0),
+            )
+            // Sample across the entire [4.0s .. 5.0s] transition window on both tracks.
+            for (step in 0..20) {
+                val timeUs = 4_000_000L + step * 50_000L
+                for (track in 0..1) {
+                    val state = TransitionFrameCalculator.evaluate(schedule, track, timeUs)
+                    val (bgX, ovX) = TransitionFrameCalculator.computeOverlayAnchors(
+                        state.translationXFraction,
+                        state.scale,
+                    )
+                    assertTrue("bgX out of bounds for $transition: $bgX", bgX in -1f..1f)
+                    assertTrue("ovX out of bounds for $transition: $ovX", ovX in -1f..1f)
+                    assertEquals(
+                        state.translationXFraction * 2f,
+                        bgX - ovX * state.scale,
+                        0.001f,
+                    )
+                }
+            }
+        }
+    }
 }
