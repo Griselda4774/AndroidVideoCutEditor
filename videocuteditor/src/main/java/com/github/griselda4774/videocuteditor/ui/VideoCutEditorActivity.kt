@@ -77,6 +77,7 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
 
     private lateinit var videoUri: Uri
     private var initialCuts: List<VideoCut> = emptyList()
+    private var autoSaveToGallery: Boolean = true
     private var videoMetadata: VideoMetadata? = null
 
     private var player: ExoPlayer? = null
@@ -122,6 +123,7 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
             EXTRA_INITIAL_CUTS,
             VideoCut::class.java,
         ) ?: emptyList()
+        autoSaveToGallery = intent.getBooleanExtra(EXTRA_AUTO_SAVE_TO_GALLERY, true)
 
         exporter = VideoCutExporter(this)
         gallerySaver = MediaStoreGalleryVideoSaver(this)
@@ -210,7 +212,13 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
                 interactionMode = InteractionMode.IDLE
                 viewModel.setExporting(exporting = false, progress = 0f)
                 result.fold(
-                    onSuccess = { exportedFile -> persistToGalleryOrRequestPermission(exportedFile) },
+                    onSuccess = { exportedFile ->
+                        if (autoSaveToGallery) {
+                            persistToGalleryOrRequestPermission(exportedFile)
+                        } else {
+                            finishWithExportedFile(exportedFile)
+                        }
+                    },
                     onFailure = { error ->
                         if (error !is CancellationException) {
                             presentAlert(
@@ -620,12 +628,7 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
                         title = getString(R.string.vce_alert_saved_title),
                         message = getString(R.string.vce_alert_saved_message),
                     ) {
-                        val resultIntent = Intent().putExtra(
-                            EXTRA_OUTPUT_FILE_PATH,
-                            exportedFile.absolutePath,
-                        )
-                        setResult(Activity.RESULT_OK, resultIntent)
-                        finish()
+                        finishWithExportedFile(exportedFile)
                     }
                 },
                 onFailure = { error ->
@@ -636,6 +639,15 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
                 },
             )
         }
+    }
+
+    private fun finishWithExportedFile(exportedFile: File) {
+        val resultIntent = Intent().putExtra(
+            EXTRA_OUTPUT_FILE_PATH,
+            exportedFile.absolutePath,
+        )
+        setResult(Activity.RESULT_OK, resultIntent)
+        finish()
     }
 
     private fun presentAlert(
@@ -658,6 +670,7 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
     companion object {
         private const val EXTRA_VIDEO_URI = "extra_video_uri"
         private const val EXTRA_INITIAL_CUTS = "extra_initial_cuts"
+        private const val EXTRA_AUTO_SAVE_TO_GALLERY = "extra_auto_save_to_gallery"
         private const val EXTRA_OUTPUT_FILE_PATH = "extra_output_file_path"
         private const val PLAYBACK_SYNC_INTERVAL_MS = 33L
 
@@ -665,9 +678,11 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
             context: Context,
             videoUri: Uri,
             cuts: List<VideoCut> = emptyList(),
+            autoSaveToGallery: Boolean = true,
         ): Intent = Intent(context, VideoCutEditorActivity::class.java).apply {
             putExtra(EXTRA_VIDEO_URI, videoUri)
             putParcelableArrayListExtra(EXTRA_INITIAL_CUTS, ArrayList(cuts))
+            putExtra(EXTRA_AUTO_SAVE_TO_GALLERY, autoSaveToGallery)
         }
 
         fun parseOutputFile(resultIntent: Intent?): File? {

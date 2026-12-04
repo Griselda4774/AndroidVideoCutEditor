@@ -38,7 +38,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.github.Griselda4774:AndroidVideoCutEditor:1.0.0")
+    implementation("com.github.Griselda4774:AndroidVideoCutEditor:1.0.1")
 }
 ```
 
@@ -58,10 +58,22 @@ private val editorLauncher = registerForActivityResult(VideoCutEditorContract())
     }
 }
 
-fun openEditor(videoUri: Uri, cuts: List<VideoCut>) {
-    editorLauncher.launch(VideoCutEditorInput(videoUri = videoUri, cuts = cuts))
+fun openEditor(
+    videoUri: Uri,
+    cuts: List<VideoCut>,
+    autoSaveToGallery: Boolean = true,
+) {
+    editorLauncher.launch(
+        VideoCutEditorInput(
+            videoUri = videoUri,
+            cuts = cuts,
+            autoSaveToGallery = autoSaveToGallery,
+        )
+    )
 }
 ```
+
+Set `autoSaveToGallery = false` if the host app wants to handle saving the exported MP4 itself (for example via `ActivityResultContracts.CreateDocument`) — the editor skips `MediaStore` Gallery saving and the `"Saved"` dialog, returning the temporary exported file immediately.
 
 ### Headless Export & File Cleanup
 
