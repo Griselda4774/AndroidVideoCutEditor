@@ -1,5 +1,7 @@
 # AndroidVideoCutEditor
 
+[![JitPack](https://jitpack.io/v/Griselda4774/AndroidVideoCutEditor.svg)](https://jitpack.io/#Griselda4774/AndroidVideoCutEditor)
+
 Android Kotlin library (`:videocuteditor`) + Demo app (`:app`) with XML + Data Binding and 100% feature parity with iOS `VideoCutEditor`.
 
 ## Features
@@ -7,10 +9,16 @@ Android Kotlin library (`:videocuteditor`) + Demo app (`:app`) with XML + Data B
 - Interactive horizontal thumbnail timeline with lazy decoding, pinch-to-zoom (`6..96 dp/s`), centered playhead, and time bubble (`MM:SS.d`).
 - Inline start/end handle trimming (`>= 3s` minimum cut duration), tap-to-select, and dimmed gaps outside cuts.
 - 7 visual transitions (`None`, `Fade`, `Slide`, `Zoom`, `Wipe`, `Cube`, `Glitch`) with configurable duration (`0.1s..2.0s`) and audio crossfade.
-- Instant render-free full-screen preview via Media3 `CompositionPlayer` with composition caching.
+- Instant render-free full-screen preview via dual synchronized Media3 `ExoPlayer` tracks with preview session caching.
 - Cuts list supporting tap selection, swipe-left deletion, and long-press drag reordering.
 - Single-pass MP4 export via Media3 `Transformer` with disk-space check, progress reporting, cancellation, and Gallery saving (`MediaStore`).
 - Adaptive compact portrait & wide landscape (`w700dp-land`) layouts with full Android 15/16 edge-to-edge support (`compileSdk = 36`, `minSdk = 28`).
+
+## Requirements
+
+- Android API 28+ (`minSdk = 28`)
+- `compileSdk = 36`
+- Java 17
 
 ## Installation (JitPack)
 
@@ -30,7 +38,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.github.griselda4774:AndroidVideoCutEditor:<tag>")
+    implementation("com.github.Griselda4774:AndroidVideoCutEditor:1.0.0")
 }
 ```
 
@@ -39,8 +47,8 @@ dependencies {
 ### Launch the Editor UI
 
 ```kotlin
+import android.net.Uri
 import com.github.griselda4774.videocuteditor.model.VideoCut
-import com.github.griselda4774.videocuteditor.storage.VideoCutFileManager
 import com.github.griselda4774.videocuteditor.ui.VideoCutEditorContract
 import com.github.griselda4774.videocuteditor.ui.VideoCutEditorInput
 
@@ -74,6 +82,10 @@ exporter.export(
     onComplete = { result -> /* Result<File> */ }
 )
 
+// Cancel an in-progress export if needed
+exporter.cancel()
+
+// Clean up temporary exported files
 VideoCutFileManager.remove(context, outputFile)
 VideoCutFileManager.clearTemporaryFiles(context)
 ```
