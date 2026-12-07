@@ -1,8 +1,10 @@
 package com.github.griselda4774.videocuteditor.ui
 
 import android.view.View
+import androidx.annotation.StringRes
 import com.github.griselda4774.videocuteditor.model.VideoCut
 import com.github.griselda4774.videocuteditor.model.VideoTransitionSettings
+import com.github.griselda4774.videocuteditor.ui.bookend.BookendLabels
 import com.github.griselda4774.videocuteditor.validation.VideoCutFormatting
 import kotlin.math.roundToInt
 
@@ -30,6 +32,10 @@ data class EditorUiState(
 
     val transitionName: String
         get() = transitionSettings.transition.displayName
+
+    @get:StringRes
+    val transitionNameRes: Int
+        get() = BookendLabels.labelRes(transitionSettings.transition)
 
     val transitionDurationEnabled: Boolean
         get() = transitionSettings.isEnabled

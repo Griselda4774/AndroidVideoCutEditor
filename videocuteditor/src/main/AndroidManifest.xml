@@ -15,5 +15,10 @@
             android:name=".ui.CutPreviewActivity"
             android:exported="false"
             android:theme="@style/Theme.VideoCutEditor.Fullscreen" />
+        <activity
+            android:name=".ui.bookend.VideoBookendEditorActivity"
+            android:exported="false"
+            android:theme="@style/Theme.VideoCutEditor"
+            android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>

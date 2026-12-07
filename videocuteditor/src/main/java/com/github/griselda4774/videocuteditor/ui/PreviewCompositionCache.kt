@@ -2,10 +2,22 @@ package com.github.griselda4774.videocuteditor.ui
 
 import android.net.Uri
 import com.github.griselda4774.videocuteditor.composition.TransitionSchedule
+import com.github.griselda4774.videocuteditor.model.VideoBookendConfiguration
 import com.github.griselda4774.videocuteditor.model.VideoCut
 import com.github.griselda4774.videocuteditor.model.VideoTransitionSettings
 import com.github.griselda4774.videocuteditor.storage.VideoMetadata
+import java.io.File
 import java.util.UUID
+
+/**
+ * Lightweight preview payload for a single Intro or Outro rendered directly via [VideoBookendRenderer]
+ * without consuming a hardware video decoder.
+ */
+internal data class PreviewBookendMedia(
+    val configuration: VideoBookendConfiguration,
+    val audioFile: File? = null,
+    val audioDurationUs: Long = 0L,
+)
 
 /**
  * Lightweight preview payload shared between [VideoCutEditorActivity] and [CutPreviewActivity].
@@ -16,6 +28,8 @@ internal data class PreviewSession(
     val settings: VideoTransitionSettings,
     val metadata: VideoMetadata,
     val schedule: TransitionSchedule,
+    val introBookend: PreviewBookendMedia? = null,
+    val outroBookend: PreviewBookendMedia? = null,
 )
 
 /**
@@ -27,6 +41,8 @@ internal object PreviewCompositionCache {
     data class Key(
         val cuts: List<VideoCut>,
         val settings: VideoTransitionSettings,
+        val intro: VideoBookendConfiguration? = null,
+        val outro: VideoBookendConfiguration? = null,
     )
 
     private var cachedKey: Key? = null

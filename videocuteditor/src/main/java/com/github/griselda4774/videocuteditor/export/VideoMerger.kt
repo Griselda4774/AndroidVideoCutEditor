@@ -12,6 +12,7 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import com.github.griselda4774.videocuteditor.bookend.PreparedBookends
 import com.github.griselda4774.videocuteditor.composition.TransitionCompositionBuilder
 import com.github.griselda4774.videocuteditor.model.VideoCut
 import com.github.griselda4774.videocuteditor.model.VideoTransitionSettings
@@ -55,6 +56,7 @@ internal class VideoMerger(
         outputFile: File,
         transitionSettings: VideoTransitionSettings,
         estimatedOutputBytes: Long,
+        bookends: PreparedBookends = PreparedBookends(),
         onProgress: (Float) -> Unit,
     ): File {
         if (cuts.isEmpty()) throw NoValidVideoException()
@@ -69,6 +71,7 @@ internal class VideoMerger(
             cuts = cuts,
             settings = transitionSettings,
             metadata = metadata,
+            bookends = bookends,
         )
 
         VideoCutFileManager.remove(appContext, outputFile)

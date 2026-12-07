@@ -14,11 +14,14 @@ import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
+import com.github.griselda4774.videocuteditor.bookend.PreparedBookendClip
+import com.github.griselda4774.videocuteditor.bookend.PreparedBookends
 import com.github.griselda4774.videocuteditor.model.VideoCut
 import com.github.griselda4774.videocuteditor.model.VideoTransition
 import com.github.griselda4774.videocuteditor.model.VideoTransitionSettings
 import com.github.griselda4774.videocuteditor.storage.VideoMetadata
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToLong
 
 /**
@@ -31,8 +34,9 @@ internal data class BuiltComposition(
 )
 
 /**
- * Builds a single-pass Media3 [Composition] directly from source clip time ranges,
- * using two interleaved tracks with gaps when transitions are enabled.
+ * Builds a single-pass Media3 [Composition] directly from source clip time ranges
+ * plus optional pre-rendered Intro and Outro bookend clips, using two interleaved tracks
+ * with gaps when transitions are enabled between highlight cuts.
  */
 @OptIn(UnstableApi::class)
 internal object TransitionCompositionBuilder {
@@ -42,40 +46,55 @@ internal object TransitionCompositionBuilder {
         cuts: List<VideoCut>,
         settings: VideoTransitionSettings,
         metadata: VideoMetadata,
+        bookends: PreparedBookends = PreparedBookends(),
     ): BuiltComposition {
         require(cuts.isNotEmpty()) { "There are no clips to compose." }
         require(metadata.hasVideo) { "The source video doesn't contain a video track." }
 
-        val schedule = TransitionScheduleCalculator.build(cuts, settings)
-        val useTwoTracks = settings.transition != VideoTransition.NONE && schedule.clips.size > 1
+        val schedule = TransitionScheduleCalculator.buildWithBookends(
+            cuts = cuts,
+            settings = settings,
+            introDurationSec = bookends.intro?.durationSec,
+            outroDurationSec = bookends.outro?.durationSec,
+        )
+        val useTwoTracks = settings.transition != VideoTransition.NONE && cuts.size > 1
         val sourceDurationUs = (metadata.durationSec * MICROS_PER_SECOND).roundToLong()
+        val hasBookendAudio = bookends.intro?.audioFile != null || bookends.outro?.audioFile != null
+        val forceAudioTrack = metadata.hasAudio || hasBookendAudio
 
-        val sequences = if (useTwoTracks) {
-            listOf(
-                buildTrackSequence(
-                    sourceUri = sourceUri,
-                    schedule = schedule,
-                    trackIndex = 0,
-                    hasAudio = metadata.hasAudio,
-                    sourceDurationUs = sourceDurationUs,
-                ),
-                buildTrackSequence(
-                    sourceUri = sourceUri,
-                    schedule = schedule,
-                    trackIndex = 1,
-                    hasAudio = metadata.hasAudio,
-                    sourceDurationUs = sourceDurationUs,
-                ),
+        val sequences = mutableListOf<EditedMediaItemSequence>()
+        if (useTwoTracks) {
+            sequences += buildTrackSequence(
+                sourceUri = sourceUri,
+                schedule = schedule,
+                trackIndex = 0,
+                sourceHasAudio = metadata.hasAudio,
+                forceAudioTrack = forceAudioTrack,
+                sourceDurationUs = sourceDurationUs,
+                bookends = bookends,
+            )
+            sequences += buildTrackSequence(
+                sourceUri = sourceUri,
+                schedule = schedule,
+                trackIndex = 1,
+                sourceHasAudio = metadata.hasAudio,
+                forceAudioTrack = forceAudioTrack,
+                sourceDurationUs = sourceDurationUs,
+                bookends = bookends,
             )
         } else {
-            listOf(
-                buildSingleSequence(
-                    sourceUri = sourceUri,
-                    schedule = schedule,
-                    hasAudio = metadata.hasAudio,
-                    sourceDurationUs = sourceDurationUs,
-                )
+            sequences += buildSingleSequence(
+                sourceUri = sourceUri,
+                schedule = schedule,
+                sourceHasAudio = metadata.hasAudio,
+                forceAudioTrack = forceAudioTrack,
+                sourceDurationUs = sourceDurationUs,
+                bookends = bookends,
             )
+        }
+
+        if (hasBookendAudio) {
+            sequences += buildBookendAudioSequence(schedule, bookends)
         }
 
         val compositionBuilder = Composition.Builder(sequences)
@@ -89,6 +108,11 @@ internal object TransitionCompositionBuilder {
                     fallbackHeight = ensureEvenDimension(metadata.displayHeight),
                 )
             )
+        } else if (bookends.intro != null || bookends.outro != null) {
+            // Ensure uniform color handling if source is HDR and device fell back to SDR bookend encode.
+            if (!metadata.colorInfo.isHdr) {
+                compositionBuilder.setHdrMode(Composition.HDR_MODE_KEEP_HDR)
+            }
         }
 
         return BuiltComposition(
@@ -100,18 +124,24 @@ internal object TransitionCompositionBuilder {
     private fun buildSingleSequence(
         sourceUri: Uri,
         schedule: TransitionSchedule,
-        hasAudio: Boolean,
+        sourceHasAudio: Boolean,
+        forceAudioTrack: Boolean,
         sourceDurationUs: Long,
+        bookends: PreparedBookends,
     ): EditedMediaItemSequence {
         val builder = EditedMediaItemSequence.Builder()
+        if (forceAudioTrack) {
+            builder.experimentalSetForceAudioTrack(true)
+        }
         for (clip in schedule.clips) {
             builder.addItem(
-                makeEditedMediaItem(
+                makeVideoItemForClip(
                     sourceUri = sourceUri,
                     clip = clip,
                     transition = VideoTransition.NONE,
-                    hasAudio = hasAudio,
+                    sourceHasAudio = sourceHasAudio,
                     sourceDurationUs = sourceDurationUs,
+                    bookends = bookends,
                 )
             )
         }
@@ -122,12 +152,14 @@ internal object TransitionCompositionBuilder {
         sourceUri: Uri,
         schedule: TransitionSchedule,
         trackIndex: Int,
-        hasAudio: Boolean,
+        sourceHasAudio: Boolean,
+        forceAudioTrack: Boolean,
         sourceDurationUs: Long,
+        bookends: PreparedBookends,
     ): EditedMediaItemSequence {
         val builder = EditedMediaItemSequence.Builder()
-        if (hasAudio) {
-            // Keep silent gap fillers aligned with the audio graph during export.
+        if (forceAudioTrack) {
+            // Keep silent gap fillers and silent bookend clips aligned with the audio graph during export.
             builder.experimentalSetForceAudioTrack(true)
         }
 
@@ -136,15 +168,16 @@ internal object TransitionCompositionBuilder {
         for (clip in trackClips) {
             val gapUs = clip.timelineStartUs - cursorUs
             if (gapUs > 0L) {
-                appendSilentVideoGap(builder, sourceUri, gapUs, sourceDurationUs, hasAudio)
+                appendSilentVideoGap(builder, sourceUri, gapUs, sourceDurationUs, sourceHasAudio)
             }
             builder.addItem(
-                makeEditedMediaItem(
+                makeVideoItemForClip(
                     sourceUri = sourceUri,
                     clip = clip,
                     transition = schedule.transition,
-                    hasAudio = hasAudio,
+                    sourceHasAudio = sourceHasAudio,
                     sourceDurationUs = sourceDurationUs,
+                    bookends = bookends,
                 )
             )
             cursorUs = clip.timelineEndUs
@@ -152,9 +185,118 @@ internal object TransitionCompositionBuilder {
 
         val trailingGapUs = schedule.totalDurationUs - cursorUs
         if (trailingGapUs > 0L) {
-            appendSilentVideoGap(builder, sourceUri, trailingGapUs, sourceDurationUs, hasAudio)
+            appendSilentVideoGap(builder, sourceUri, trailingGapUs, sourceDurationUs, sourceHasAudio)
         }
         return builder.build()
+    }
+
+    private fun buildBookendAudioSequence(
+        schedule: TransitionSchedule,
+        bookends: PreparedBookends,
+    ): EditedMediaItemSequence {
+        val builder = EditedMediaItemSequence.Builder()
+            .experimentalSetForceAudioTrack(true)
+
+        val introClip = schedule.clips.firstOrNull { it.bookendSlot == BookendSlot.INTRO }
+        val outroClip = schedule.clips.firstOrNull { it.bookendSlot == BookendSlot.OUTRO }
+
+        val introDurationUs = introClip?.durationUs ?: 0L
+        val outroDurationUs = outroClip?.durationUs ?: 0L
+        val cutsSpanUs = (schedule.totalDurationUs - introDurationUs - outroDurationUs).coerceAtLeast(0L)
+
+        if (introDurationUs > 0L) {
+            appendBookendAudioOrGap(builder, bookends.intro, introDurationUs)
+        }
+        if (cutsSpanUs > 0L) {
+            builder.addGap(cutsSpanUs)
+        }
+        if (outroDurationUs > 0L) {
+            appendBookendAudioOrGap(builder, bookends.outro, outroDurationUs)
+        }
+        return builder.build()
+    }
+
+    private fun appendBookendAudioOrGap(
+        builder: EditedMediaItemSequence.Builder,
+        bookend: PreparedBookendClip?,
+        slotDurationUs: Long,
+    ) {
+        val audioFile = bookend?.audioFile
+        if (bookend == null || audioFile == null || !audioFile.exists() || bookend.audioDurationUs <= 0L) {
+            builder.addGap(slotDurationUs)
+            return
+        }
+        val playUs = min(bookend.audioDurationUs, slotDurationUs).coerceAtLeast(1L)
+        val fadeInUs = (bookend.audioFadeInSec * MICROS_PER_SECOND).roundToLong()
+        val fadeOutUs = (bookend.audioFadeOutSec * MICROS_PER_SECOND).roundToLong()
+
+        val mediaItem = MediaItem.Builder()
+            .setUri(Uri.fromFile(audioFile))
+            .setClippingConfiguration(
+                MediaItem.ClippingConfiguration.Builder()
+                    .setStartPositionUs(0L)
+                    .setEndPositionUs(playUs)
+                    .build()
+            )
+            .build()
+
+        val processor = BookendAudioProcessor(
+            audioDurationUs = playUs,
+            volume = bookend.audioVolume,
+            fadeInUs = fadeInUs,
+            fadeOutUs = fadeOutUs,
+        )
+        builder.addItem(
+            EditedMediaItem.Builder(mediaItem)
+                .setDurationUs(max(bookend.audioDurationUs, playUs))
+                .setRemoveVideo(true)
+                .setEffects(Effects(listOf(processor), emptyList()))
+                .build()
+        )
+        val trailingSilenceUs = slotDurationUs - playUs
+        if (trailingSilenceUs > 0L) {
+            builder.addGap(trailingSilenceUs)
+        }
+    }
+
+    private fun makeVideoItemForClip(
+        sourceUri: Uri,
+        clip: ScheduledClip,
+        transition: VideoTransition,
+        sourceHasAudio: Boolean,
+        sourceDurationUs: Long,
+        bookends: PreparedBookends,
+    ): EditedMediaItem {
+        return when (clip.bookendSlot) {
+            BookendSlot.INTRO -> makeBookendVideoItem(requireNotNull(bookends.intro), clip)
+            BookendSlot.OUTRO -> makeBookendVideoItem(requireNotNull(bookends.outro), clip)
+            BookendSlot.NONE -> makeSourceCutItem(
+                sourceUri = sourceUri,
+                clip = clip,
+                transition = transition,
+                hasAudio = sourceHasAudio,
+                sourceDurationUs = sourceDurationUs,
+            )
+        }
+    }
+
+    private fun makeBookendVideoItem(
+        bookend: PreparedBookendClip,
+        clip: ScheduledClip,
+    ): EditedMediaItem {
+        val mediaItem = MediaItem.Builder()
+            .setUri(Uri.fromFile(bookend.videoFile))
+            .setClippingConfiguration(
+                MediaItem.ClippingConfiguration.Builder()
+                    .setStartPositionUs(0L)
+                    .setEndPositionUs(clip.durationUs)
+                    .build()
+            )
+            .build()
+        return EditedMediaItem.Builder(mediaItem)
+            .setDurationUs(clip.durationUs)
+            .setRemoveAudio(true)
+            .build()
     }
 
     /**
@@ -195,7 +337,7 @@ internal object TransitionCompositionBuilder {
         }
     }
 
-    private fun makeEditedMediaItem(
+    private fun makeSourceCutItem(
         sourceUri: Uri,
         clip: ScheduledClip,
         transition: VideoTransition,

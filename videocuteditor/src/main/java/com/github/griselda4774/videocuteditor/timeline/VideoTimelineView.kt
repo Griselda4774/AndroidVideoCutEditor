@@ -113,6 +113,11 @@ class VideoTimelineView @JvmOverloads constructor(
     private val scrollView: TimelineScrollView
     private val scrollContainer: FrameLayout
     private val contentView: FrameLayout
+    private var introView: View? = null
+    private var outroView: View? = null
+    private val bookendWidthPx: Int = (56f * density).roundToInt()
+    private var leftInsetPx: Int = 0
+    private var rightInsetPx: Int = 0
     private val thumbnailsView: FrameLayout
     private val overlayView: CutOverlayView
     private val playheadView: View
@@ -189,7 +194,7 @@ class VideoTimelineView @JvmOverloads constructor(
             }
         }
 
-        val trackTopPx = (28f * density).roundToInt()
+        val trackTopPx = (23f * density).roundToInt()
         addView(
             scrollView,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT).apply {
@@ -207,24 +212,24 @@ class VideoTimelineView @JvmOverloads constructor(
             playheadView,
             LayoutParams((2f * density).roundToInt().coerceAtLeast(2), LayoutParams.MATCH_PARENT).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = (24f * density).roundToInt()
+                topMargin = (20f * density).roundToInt()
             }
         )
 
         timeBubble = TextView(context).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 setColor(Color.argb(245, 28, 32, 36))
-                cornerRadius = 7f * density
+                cornerRadius = 6f * density
                 setStroke((1f * density).roundToInt().coerceAtLeast(1), Color.argb(70, 255, 255, 255))
             }
         }
         addView(
             timeBubble,
-            LayoutParams((80f * density).roundToInt(), (24f * density).roundToInt()).apply {
+            LayoutParams((70f * density).roundToInt(), (20f * density).roundToInt()).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             }
         )
@@ -241,6 +246,20 @@ class VideoTimelineView @JvmOverloads constructor(
 
         configureOverlay()
         updateTimeBubble()
+    }
+
+    /**
+     * Attaches optional Intro and Outro views adjacent to the video track in the same
+     * scrolling coordinate space without shifting source video timestamps (t = 0 stays centered).
+     */
+    fun setBookendViews(intro: View?, outro: View?) {
+        introView?.let { scrollContainer.removeView(it) }
+        outroView?.let { scrollContainer.removeView(it) }
+        introView = intro
+        outroView = outro
+        intro?.let { scrollContainer.addView(it, LayoutParams(bookendWidthPx, LayoutParams.MATCH_PARENT)) }
+        outro?.let { scrollContainer.addView(it, LayoutParams(bookendWidthPx, LayoutParams.MATCH_PARENT)) }
+        updateTimelineDimensions()
     }
 
     /** Binds a source video URI and duration (seconds) to this timeline. */
@@ -262,7 +281,8 @@ class VideoTimelineView @JvmOverloads constructor(
         updateTimeBubble()
         if (width <= 0) return
 
-        val targetScrollX = coordinateSpace.xPosition(currentTime).roundToInt()
+        val leadingExtra = leftInsetPx - coordinateSpace.horizontalInset.roundToInt()
+        val targetScrollX = (coordinateSpace.xPosition(currentTime) + leadingExtra).roundToInt()
         isApplyingProgrammaticScroll = true
         if (animated) {
             scrollView.smoothScrollTo(targetScrollX, 0)
@@ -403,18 +423,32 @@ class VideoTimelineView @JvmOverloads constructor(
             pixelsPerSecond = pixelsPerSecond,
             viewportWidth = viewportWidth,
         )
-        val insetPx = coordinateSpace.horizontalInset.roundToInt()
+        val baseInsetPx = coordinateSpace.horizontalInset.roundToInt()
+        leftInsetPx = max(baseInsetPx, if (introView != null) bookendWidthPx else 0)
+        rightInsetPx = max(baseInsetPx, if (outroView != null) bookendWidthPx else 0)
         val contentWidthPx = coordinateSpace.contentWidth.roundToInt().coerceAtLeast(1)
 
         val contentLp = (contentView.layoutParams as LayoutParams).apply {
             width = contentWidthPx
             height = LayoutParams.MATCH_PARENT
-            leftMargin = insetPx
-            rightMargin = insetPx
+            leftMargin = leftInsetPx
+            rightMargin = rightInsetPx
         }
         contentView.layoutParams = contentLp
+
+        introView?.let { view ->
+            view.layoutParams = LayoutParams(bookendWidthPx, LayoutParams.MATCH_PARENT).apply {
+                leftMargin = (leftInsetPx - bookendWidthPx).coerceAtLeast(0)
+            }
+        }
+        outroView?.let { view ->
+            view.layoutParams = LayoutParams(bookendWidthPx, LayoutParams.MATCH_PARENT).apply {
+                leftMargin = leftInsetPx + contentWidthPx
+            }
+        }
+
         scrollContainer.layoutParams = LayoutParams(
-            contentWidthPx + insetPx * 2,
+            leftInsetPx + contentWidthPx + rightInsetPx,
             LayoutParams.MATCH_PARENT,
         )
         overlayView.invalidate()
@@ -433,7 +467,8 @@ class VideoTimelineView @JvmOverloads constructor(
         updateVisibleThumbnails()
         if (isApplyingProgrammaticScroll || interaction != Interaction.USER_SCRUBBING) return
 
-        currentTime = coordinateSpace.timeForXPosition(scrollX.toFloat())
+        val leadingExtra = leftInsetPx - coordinateSpace.horizontalInset.roundToInt()
+        currentTime = coordinateSpace.timeForXPosition((scrollX - leadingExtra).toFloat())
         selectCutUnderPlayheadIfNeeded()
         updateTimeBubble()
 
@@ -448,7 +483,8 @@ class VideoTimelineView @JvmOverloads constructor(
 
     private fun finishScrubbing() {
         if (interaction != Interaction.USER_SCRUBBING || isTouchingTimeline || isFlinging) return
-        currentTime = coordinateSpace.timeForXPosition(scrollView.scrollX.toFloat())
+        val leadingExtra = leftInsetPx - coordinateSpace.horizontalInset.roundToInt()
+        currentTime = coordinateSpace.timeForXPosition((scrollView.scrollX - leadingExtra).toFloat())
         selectCutUnderPlayheadIfNeeded()
         interaction = Interaction.IDLE
         onInteractionChanged?.invoke(interaction)
@@ -492,7 +528,7 @@ class VideoTimelineView @JvmOverloads constructor(
         val tileWidth = thumbnailWidthPx
         if (viewportWidth <= 0f || trackHeight <= 0 || contentWidth <= 0f || tileWidth <= 0f) return
 
-        val inset = coordinateSpace.horizontalInset
+        val inset = leftInsetPx.toFloat()
         val visibleMinX = max(0f, scrollView.scrollX - inset)
         val visibleMaxX = min(contentWidth, scrollView.scrollX - inset + viewportWidth)
         val firstIndex = max(0, floor(visibleMinX / tileWidth).toInt() - THUMBNAIL_BUFFER_TILES)

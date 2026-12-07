@@ -14,8 +14,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.github.griselda4774.videocuteditor.demo.databinding.ActivityMainBinding
-import com.github.griselda4774.videocuteditor.ui.VideoCutEditorContract
 import com.github.griselda4774.videocuteditor.ui.VideoCutEditorInput
+import com.github.griselda4774.videocuteditor.ui.VideoCutEditorResultContract
 import kotlinx.coroutines.launch
 
 /**
@@ -35,10 +35,11 @@ class MainActivity : AppCompatActivity(), MainHandlers {
     }
 
     private val cutEditorLauncher = registerForActivityResult(
-        VideoCutEditorContract()
-    ) { outputFile ->
+        VideoCutEditorResultContract(this)
+    ) { result ->
+        val outputFile = result?.outputFile
         if (outputFile != null) {
-            viewModel.onExportCompleted(outputFile)
+            viewModel.onExportCompleted(outputFile, result.intro, result.outro)
             startActivity(ResultPlayerActivity.createIntent(this, outputFile))
         }
     }
@@ -71,11 +72,26 @@ class MainActivity : AppCompatActivity(), MainHandlers {
     override fun onOpenEditorClicked() {
         val state = viewModel.uiState.value
         val uri = state.selectedVideoUri ?: return
-        cutEditorLauncher.launch(VideoCutEditorInput(videoUri = uri, cuts = state.demoCuts))
+        cutEditorLauncher.launch(
+            VideoCutEditorInput(
+                videoUri = uri,
+                cuts = state.demoCuts,
+                introEnabled = state.introEnabled,
+                outroEnabled = state.outroEnabled,
+            )
+        )
     }
 
     override fun onClearFilesClicked() {
         viewModel.clearTemporaryFiles()
+    }
+
+    override fun onIntroEnabledChanged(enabled: Boolean) {
+        viewModel.setIntroEnabled(enabled)
+    }
+
+    override fun onOutroEnabledChanged(enabled: Boolean) {
+        viewModel.setOutroEnabled(enabled)
     }
 
     private fun applyEdgeToEdgeInsets() {

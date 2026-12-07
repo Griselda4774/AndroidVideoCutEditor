@@ -6,7 +6,9 @@ import com.github.griselda4774.videocuteditor.model.VideoCut
 data class MainUiState(
     val selectedVideoUri: Uri? = null,
     val demoCuts: List<VideoCut> = emptyList(),
-    val statusText: String = "No video selected",
+    val introEnabled: Boolean = true,
+    val outroEnabled: Boolean = true,
+    val statusText: String = "",
 ) {
     val canOpenEditor: Boolean
         get() = selectedVideoUri != null
@@ -16,4 +18,6 @@ interface MainHandlers {
     fun onSelectVideoClicked()
     fun onOpenEditorClicked()
     fun onClearFilesClicked()
+    fun onIntroEnabledChanged(enabled: Boolean)
+    fun onOutroEnabledChanged(enabled: Boolean)
 }

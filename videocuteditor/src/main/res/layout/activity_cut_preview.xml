@@ -45,6 +45,14 @@
                 android:id="@+id/surfaceTrack1"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent" />
+
+            <ImageView
+                android:id="@+id/bookendPreviewImage"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:alpha="0"
+                android:importantForAccessibility="no"
+                android:scaleType="fitCenter" />
         </FrameLayout>
 
         <ImageButton

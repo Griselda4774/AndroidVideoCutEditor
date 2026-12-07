@@ -1,9 +1,12 @@
 package com.github.griselda4774.videocuteditor.storage
 
 import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.github.griselda4774.videocuteditor.bookend.VideoBookendOutputColor
 import java.io.File
 
 /**
@@ -16,6 +19,8 @@ data class VideoMetadata(
     val hasVideo: Boolean,
     val hasAudio: Boolean,
     val fileSizeBytes: Long,
+    val frameRate: Float = 30f,
+    val colorInfo: VideoBookendOutputColor = VideoBookendOutputColor.SDR_BT709,
 ) {
     val aspectRatio: Float
         get() = if (displayWidth > 0 && displayHeight > 0) {
@@ -53,10 +58,20 @@ class AndroidVideoMetadataReader(private val context: Context) : VideoMetadataRe
             val hasAudio = retriever.extractMetadata(
                 MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO
             ) == "yes"
+            val retrieverFps = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE
+            )?.toFloatOrNull()
 
             val rotated = rotation == 90 || rotation == 270
             val displayWidth = if (rotated) rawHeight else rawWidth
             val displayHeight = if (rotated) rawWidth else rawHeight
+
+            val (extractorFps, colorInfo) = readStreamFormatDetails(uri)
+            val resolvedFps = when {
+                extractorFps != null && extractorFps.isFinite() && extractorFps > 0f -> extractorFps
+                retrieverFps != null && retrieverFps.isFinite() && retrieverFps > 0f -> retrieverFps
+                else -> 30f
+            }.coerceIn(15f, 120f)
 
             VideoMetadata(
                 durationSec = durationMs / 1000.0,
@@ -65,10 +80,58 @@ class AndroidVideoMetadataReader(private val context: Context) : VideoMetadataRe
                 hasVideo = hasVideo,
                 hasAudio = hasAudio,
                 fileSizeBytes = queryFileSize(uri),
+                frameRate = resolvedFps,
+                colorInfo = colorInfo,
             )
         } finally {
             runCatching { retriever.release() }
         }
+    }
+
+    private fun readStreamFormatDetails(uri: Uri): Pair<Float?, VideoBookendOutputColor> {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(context, uri, null)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (!mime.startsWith("video/")) continue
+
+                val fps = readFrameRate(format)
+                val standard = if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                    format.getInteger(MediaFormat.KEY_COLOR_STANDARD)
+                } else {
+                    VideoBookendOutputColor.COLOR_STANDARD_BT709
+                }
+                val transfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                    format.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                } else {
+                    VideoBookendOutputColor.COLOR_TRANSFER_SDR_VIDEO
+                }
+                val range = if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                    format.getInteger(MediaFormat.KEY_COLOR_RANGE)
+                } else {
+                    VideoBookendOutputColor.COLOR_RANGE_LIMITED
+                }
+                return fps to VideoBookendOutputColor(
+                    colorStandard = standard,
+                    colorTransfer = transfer,
+                    colorRange = range,
+                )
+            }
+            null to VideoBookendOutputColor.SDR_BT709
+        } catch (_: Throwable) {
+            null to VideoBookendOutputColor.SDR_BT709
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun readFrameRate(format: MediaFormat): Float? {
+        if (!format.containsKey(MediaFormat.KEY_FRAME_RATE)) return null
+        return runCatching { format.getFloat(MediaFormat.KEY_FRAME_RATE) }
+            .recoverCatching { format.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() }
+            .getOrNull()
     }
 
     private fun queryFileSize(uri: Uri): Long {

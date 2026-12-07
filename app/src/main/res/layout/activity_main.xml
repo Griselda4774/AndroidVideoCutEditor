@@ -28,6 +28,24 @@
             android:textSize="22sp"
             android:textStyle="bold" />
 
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/introToggle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:checked="@{uiState.introEnabled}"
+            android:onCheckedChanged="@{(_, checked) -> handlers.onIntroEnabledChanged(checked)}"
+            android:text="@string/demo_enable_intro" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/outroToggle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            android:checked="@{uiState.outroEnabled}"
+            android:onCheckedChanged="@{(_, checked) -> handlers.onOutroEnabledChanged(checked)}"
+            android:text="@string/demo_enable_outro" />
+
         <com.google.android.material.button.MaterialButton
             android:id="@+id/selectVideoButton"
             android:layout_width="match_parent"
