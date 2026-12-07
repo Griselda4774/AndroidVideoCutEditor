@@ -79,7 +79,7 @@ publishing {
             artifactId = "videocuteditor"
             version = (findProperty("version") as? String)
                 ?.takeIf { it.isNotBlank() && it != "unspecified" }
-                ?: "1.0.1"
+                ?: "1.0.2"
 
             afterEvaluate {
                 from(components["release"])

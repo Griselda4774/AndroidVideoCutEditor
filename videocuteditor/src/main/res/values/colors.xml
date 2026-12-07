@@ -13,4 +13,7 @@
     <color name="vce_play_button_bg">#66000000</color>
     <color name="vce_progress_track">#26FFFFFF</color>
     <color name="vce_delete_red">#FFFF453A</color>
+    <color name="vce_surface_bookend_configured">#1FFFD60A</color>
+    <color name="vce_divider">#21FFFFFF</color>
+    <color name="vce_input_border">#59B0B8BE</color>
 </resources>

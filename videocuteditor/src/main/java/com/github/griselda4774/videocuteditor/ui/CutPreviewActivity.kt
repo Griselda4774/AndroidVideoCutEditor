@@ -9,6 +9,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.SeekBar
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.constraintlayout.widget.ConstraintLayout
@@ -17,6 +18,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updateLayoutParams
 import androidx.core.view.updatePadding
 import androidx.databinding.DataBindingUtil
+import androidx.lifecycle.ViewModel
 import com.github.griselda4774.videocuteditor.R
 import com.github.griselda4774.videocuteditor.composition.TransitionFrameState
 import com.github.griselda4774.videocuteditor.databinding.ActivityCutPreviewBinding
@@ -34,12 +36,35 @@ data class CutPreviewUiState(
 )
 
 /**
- * Full-screen real-time composition preview player rendering all 7 transitions and audio
- * crossfades without an intermediate render-to-file export step.
+ * Retains [TransitionPreviewController] across configuration changes so rotating the screen
+ * keeps full-screen preview playback running continuously without pausing or re-buffering.
+ */
+internal class CutPreviewViewModel : ViewModel() {
+    var controller: TransitionPreviewController? = null
+    var startedInitialPlayback: Boolean = false
+
+    fun getOrCreateController(
+        context: Context,
+        session: PreviewSession,
+    ): TransitionPreviewController {
+        controller?.let { return it }
+        return TransitionPreviewController(context, session).also { controller = it }
+    }
+
+    override fun onCleared() {
+        controller?.release()
+        controller = null
+    }
+}
+
+/**
+ * Full-screen real-time composition preview player rendering all 7 transitions, Intro/Outro
+ * title animations, and audio envelopes without an intermediate render-to-file export step.
  */
 class CutPreviewActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityCutPreviewBinding
+    private val viewModel: CutPreviewViewModel by viewModels()
     private var controller: TransitionPreviewController? = null
     private var totalDurationUs: Long = 0L
     private var isUserScrubbing: Boolean = false
@@ -70,24 +95,32 @@ class CutPreviewActivity : AppCompatActivity() {
         applyStageAspectRatio(session.metadata.displayWidth, session.metadata.displayHeight)
         setupSeekBar()
 
-        controller = TransitionPreviewController(
-            context = this,
-            session = session,
+        val activeController = viewModel.getOrCreateController(this, session)
+        controller = activeController
+        activeController.attachViews(
             surfaceTrack0 = binding.surfaceTrack0,
             surfaceTrack1 = binding.surfaceTrack1,
+            bookendImageView = binding.bookendPreviewImage,
             onVisualUpdate = { update -> renderFrameUpdate(update) },
             onError = { message -> showPreviewError(message) },
-        ).also { it.play() }
+        )
+        if (!viewModel.startedInitialPlayback) {
+            viewModel.startedInitialPlayback = true
+            activeController.play()
+        }
     }
 
     override fun onPause() {
         super.onPause()
-        controller?.pause()
+        // Keep playing seamlessly across device rotation; pause only when leaving the screen.
+        if (!isChangingConfigurations) {
+            controller?.pause()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        controller?.release()
+        controller?.detachViews()
         controller = null
     }
 
@@ -125,6 +158,7 @@ class CutPreviewActivity : AppCompatActivity() {
         val stageHeight = binding.previewStage.height
         applySurfaceState(binding.surfaceTrack0, update.track0State, stageWidth, stageHeight)
         applySurfaceState(binding.surfaceTrack1, update.track1State, stageWidth, stageHeight)
+        binding.bookendPreviewImage.alpha = update.bookendAlpha.coerceIn(0f, 1f)
 
         val progress = if (update.totalDurationUs > 0L) {
             ((update.timelineUs.toDouble() / update.totalDurationUs.toDouble()) * 1000.0)

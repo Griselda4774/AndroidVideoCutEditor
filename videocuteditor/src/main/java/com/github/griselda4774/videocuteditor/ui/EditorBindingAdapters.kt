@@ -3,6 +3,8 @@ package com.github.griselda4774.videocuteditor.ui
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageButton
+import android.widget.TextView
+import androidx.annotation.StringRes
 import androidx.core.view.isVisible
 import androidx.databinding.BindingAdapter
 import com.github.griselda4774.videocuteditor.R
@@ -11,6 +13,14 @@ import com.github.griselda4774.videocuteditor.R
  * Custom Data Binding adapters shared across editor XML layouts.
  */
 object EditorBindingAdapters {
+
+    @JvmStatic
+    @BindingAdapter("vceTextRes")
+    fun setTextRes(view: TextView, @StringRes resId: Int) {
+        if (resId != 0) {
+            view.setText(resId)
+        }
+    }
 
     @JvmStatic
     @BindingAdapter("vceVisible")

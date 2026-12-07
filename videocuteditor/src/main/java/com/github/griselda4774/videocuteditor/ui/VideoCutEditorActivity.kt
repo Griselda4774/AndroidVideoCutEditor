@@ -5,12 +5,22 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Outline
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.SeekBar
+import android.widget.TextView
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -27,24 +37,31 @@ import androidx.databinding.DataBindingUtil
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.github.griselda4774.videocuteditor.R
+import com.github.griselda4774.videocuteditor.bookend.VideoBookendRenderer
+import com.github.griselda4774.videocuteditor.bookend.VideoBookendSession
 import com.github.griselda4774.videocuteditor.composition.TransitionScheduleCalculator
 import com.github.griselda4774.videocuteditor.databinding.ActivityVideoCutEditorBinding
 import com.github.griselda4774.videocuteditor.export.VideoCutExporter
+import com.github.griselda4774.videocuteditor.export.VideoMerger
+import com.github.griselda4774.videocuteditor.model.VideoBookendConfiguration
 import com.github.griselda4774.videocuteditor.model.VideoCut
 import com.github.griselda4774.videocuteditor.model.VideoTransition
 import com.github.griselda4774.videocuteditor.model.VideoTransitionSettings
 import com.github.griselda4774.videocuteditor.storage.AndroidVideoMetadataReader
+import com.github.griselda4774.videocuteditor.storage.BookendTransferStore
 import com.github.griselda4774.videocuteditor.storage.GalleryVideoSaver
 import com.github.griselda4774.videocuteditor.storage.MediaStoreGalleryVideoSaver
+import com.github.griselda4774.videocuteditor.storage.VideoBookendPreferences
 import com.github.griselda4774.videocuteditor.storage.VideoCutFileManager
 import com.github.griselda4774.videocuteditor.storage.VideoMetadata
 import com.github.griselda4774.videocuteditor.timeline.VideoTimelineView
+import com.github.griselda4774.videocuteditor.ui.bookend.BookendLabels
+import com.github.griselda4774.videocuteditor.ui.bookend.VideoBookendEditorActivity
 import com.github.griselda4774.videocuteditor.validation.VideoCutValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -81,6 +98,7 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
     private var videoMetadata: VideoMetadata? = null
 
     private var player: ExoPlayer? = null
+    private var playerListener: Player.Listener? = null
     private var scrubSeekController: ScrubSeekController? = null
     private var interactionMode: InteractionMode = InteractionMode.IDLE
 
@@ -91,6 +109,27 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
     private var previewJob: Job? = null
     private var previewRequestId: UUID? = null
     private var pendingGallerySaveFile: File? = null
+
+    private var editingBookendIsIntro: Boolean = true
+    private var introTimelineButton: LinearLayout? = null
+    private var outroTimelineButton: LinearLayout? = null
+    private var introCardThumbnail: Bitmap? = null
+    private var outroCardThumbnail: Bitmap? = null
+    private var bookendThumbJob: Job? = null
+
+    private val bookendEditorLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { activityResult ->
+        when (val parsed = VideoBookendEditorActivity.parseResult(this, activityResult.resultCode, activityResult.data)) {
+            is VideoBookendEditorActivity.EditorResult.Saved -> {
+                applyBookendChange(editingBookendIsIntro, parsed.configuration)
+            }
+            is VideoBookendEditorActivity.EditorResult.Removed -> {
+                applyBookendChange(editingBookendIsIntro, null)
+            }
+            is VideoBookendEditorActivity.EditorResult.Cancelled -> Unit
+        }
+    }
 
     private val legacyStoragePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -124,6 +163,26 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
             VideoCut::class.java,
         ) ?: emptyList()
         autoSaveToGallery = intent.getBooleanExtra(EXTRA_AUTO_SAVE_TO_GALLERY, true)
+        val introEnabled = intent.getBooleanExtra(EXTRA_INTRO_ENABLED, true)
+        val outroEnabled = intent.getBooleanExtra(EXTRA_OUTRO_ENABLED, true)
+        val hasInitialIntro = intent.getBooleanExtra(EXTRA_HAS_INITIAL_INTRO, false)
+        val hasInitialOutro = intent.getBooleanExtra(EXTRA_HAS_INITIAL_OUTRO, false)
+        val initialIntro = if (hasInitialIntro) {
+            BookendTransferStore.consume(this, intent.getStringExtra(EXTRA_INITIAL_INTRO_TOKEN))
+        } else {
+            VideoBookendPreferences.load(this, isIntro = true)
+        }
+        val initialOutro = if (hasInitialOutro) {
+            BookendTransferStore.consume(this, intent.getStringExtra(EXTRA_INITIAL_OUTRO_TOKEN))
+        } else {
+            VideoBookendPreferences.load(this, isIntro = false)
+        }
+        viewModel.initializeBookendsIfNeeded(
+            introEnabled = introEnabled,
+            outroEnabled = outroEnabled,
+            initialIntro = initialIntro,
+            initialOutro = initialOutro,
+        )
 
         exporter = VideoCutExporter(this)
         gallerySaver = MediaStoreGalleryVideoSaver(this)
@@ -137,34 +196,57 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
         setupCutsList()
         setupPlayer()
         setupTimelineCallbacks()
+        setupTimelineBookendButtons()
         observeUiState()
         startPlaybackSyncLoop()
         loadVideoMetadata()
+        refreshBookendThumbnailsAndUI()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.restorePlayerAfterBackground()
     }
 
     override fun onStop() {
         super.onStop()
-        player?.pause()
         binding.timelineView.cancelThumbnailLoading()
         cancelPreviewPreparation()
-        if (interactionMode == InteractionMode.EXPORTING && isFinishing) {
-            exporter.cancel()
+        if (!isChangingConfigurations) {
+            // Free hardware video codec while CutPreviewActivity or another screen is foreground,
+            // while keeping playback running seamlessly across device rotations.
+            viewModel.releaseHardwareDecoderForBackground()
+            if (interactionMode == InteractionMode.PLAYING) {
+                interactionMode = InteractionMode.IDLE
+            }
+            viewModel.updatePlayingOnly(false)
+            if (interactionMode == InteractionMode.EXPORTING && isFinishing) {
+                exporter.cancel()
+            }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        bookendThumbJob?.cancel()
         cancelPreviewPreparation()
-        exporter.cancel()
+        if (isFinishing) {
+            exporter.release()
+            PreviewCompositionCache.clear()
+        } else {
+            exporter.cancel()
+        }
         scrubSeekController?.release()
         scrubSeekController = null
+        playerListener?.let { player?.removeListener(it) }
+        playerListener = null
         binding.playerView.player = null
-        player?.release()
         player = null
         binding.timelineView.release()
-        if (isFinishing) {
-            PreviewCompositionCache.clear()
-        }
+        introCardThumbnail?.let { if (!it.isRecycled) it.recycle() }
+        outroCardThumbnail?.let { if (!it.isRecycled) it.recycle() }
+        introCardThumbnail = null
+        outroCardThumbnail = null
     }
 
     // region VideoCutEditorHandlers
@@ -204,6 +286,8 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
             sourceUri = videoUri,
             cuts = viewModel.cuts,
             transitionSettings = viewModel.uiState.value.transitionSettings,
+            intro = viewModel.activeIntroConfiguration,
+            outro = viewModel.activeOutroConfiguration,
             outputFile = outputFile,
             onProgress = { progress ->
                 viewModel.setExporting(exporting = true, progress = progress)
@@ -252,7 +336,7 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
         val popup = PopupMenu(this, anchor)
         val current = viewModel.uiState.value.transitionSettings.transition
         VideoTransition.entries.forEachIndexed { index, transition ->
-            popup.menu.add(0, index, index, transition.displayName).apply {
+            popup.menu.add(0, index, index, BookendLabels.label(this, transition)).apply {
                 isCheckable = true
                 isChecked = transition == current
             }
@@ -283,7 +367,7 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
                 syncViewsWithModel(scrollToSelected = false)
                 binding.timelineView.setCurrentTime(result.centerTimeSec, animated = false)
                 scrubSeekController?.finishScrubSeek(result.centerTimeSec)
-                binding.cutsRecyclerView.smoothScrollToPosition(result.index)
+                binding.cutsRecyclerView.smoothScrollToPosition(cutAdapter.adapterPositionForCut(result.index))
             }
         }
     }
@@ -306,7 +390,14 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
         viewModel.updatePlayingOnly(false)
 
         val settings = viewModel.uiState.value.transitionSettings
-        val cacheKey = PreviewCompositionCache.Key(cuts = selectedCuts, settings = settings)
+        val activeIntro = viewModel.activeIntroConfiguration
+        val activeOutro = viewModel.activeOutroConfiguration
+        val cacheKey = PreviewCompositionCache.Key(
+            cuts = selectedCuts,
+            settings = settings,
+            intro = activeIntro,
+            outro = activeOutro,
+        )
         PreviewCompositionCache.getIfMatches(cacheKey)?.let { cachedToken ->
             startActivity(CutPreviewActivity.createIntent(this, cachedToken))
             return
@@ -318,14 +409,37 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
 
         previewJob = lifecycleScope.launch {
             try {
+                val introBookend = activeIntro?.let { cfg ->
+                    val audio = exporter.bookendSession.preparePreviewAudio(cfg)
+                    PreviewBookendMedia(
+                        configuration = cfg.validated(),
+                        audioFile = audio?.first,
+                        audioDurationUs = audio?.second ?: 0L,
+                    )
+                }
+                val outroBookend = activeOutro?.let { cfg ->
+                    val audio = exporter.bookendSession.preparePreviewAudio(cfg)
+                    PreviewBookendMedia(
+                        configuration = cfg.validated(),
+                        audioFile = audio?.first,
+                        audioDurationUs = audio?.second ?: 0L,
+                    )
+                }
                 val session = withContext(Dispatchers.Default) {
-                    val schedule = TransitionScheduleCalculator.build(selectedCuts, settings)
+                    val schedule = TransitionScheduleCalculator.buildWithBookends(
+                        cuts = selectedCuts,
+                        settings = settings,
+                        introDurationSec = introBookend?.configuration?.duration,
+                        outroDurationSec = outroBookend?.configuration?.duration,
+                    )
                     PreviewSession(
                         sourceUri = videoUri,
                         cuts = selectedCuts,
                         settings = settings,
                         metadata = metadata,
                         schedule = schedule,
+                        introBookend = introBookend,
+                        outroBookend = outroBookend,
                     )
                 }
                 if (!canPresentPreview(requestId)) return@launch
@@ -389,47 +503,237 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
     }
 
     private fun setupCutsList() {
-        cutAdapter = CutItemAdapter { index ->
-            selectHighlight(index)
-        }
+        cutAdapter = CutItemAdapter(
+            onSelectCut = { index -> selectHighlight(index) },
+            onDeleteCut = { index -> deleteCutAt(index) },
+            onEditBookend = { isIntro -> openBookendEditor(isIntro) },
+        )
         binding.cutsRecyclerView.apply {
             layoutManager = LinearLayoutManager(this@VideoCutEditorActivity)
             adapter = cutAdapter
         }
 
-        // Match iOS compact (88dp) vs wide (76dp) row height.
+        // Compact (72dp) vs wide (66dp) row height leaving more vertical space for the list.
         val isWide = resources.configuration.screenWidthDp >= 700 &&
             resources.configuration.screenWidthDp > resources.configuration.screenHeightDp * 1.15f
-        val rowHeightDp = if (isWide) 76f else 88f
+        val rowHeightDp = if (isWide) 66f else 72f
         cutAdapter.setRowHeightPx((rowHeightDp * resources.displayMetrics.density).roundToInt())
 
         cutAdapter.attachTouchGestures(
             recyclerView = binding.cutsRecyclerView,
-            onDelete = { index -> deleteCutAt(index) },
             onMove = { from, to -> moveCut(from, to) },
             onDragFinished = {
                 // Re-bind rows after drag settles so "1.", "2.", ... numbering stays accurate.
-                cutAdapter.submitList(viewModel.cuts, viewModel.selectedCutIndex)
+                submitAdapterList(viewModel.selectedCutIndex)
             },
         )
     }
 
-    private fun setupPlayer() {
-        val exoPlayer = ExoPlayer.Builder(this).build().apply {
-            addListener(object : Player.Listener {
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    if (interactionMode != InteractionMode.USER_SCRUBBING) {
-                        interactionMode = if (isPlaying) InteractionMode.PLAYING else InteractionMode.IDLE
-                    }
-                    viewModel.updatePlayingOnly(isPlaying)
-                }
-            })
-            setMediaItem(MediaItem.fromUri(videoUri))
-            prepare()
+    private fun setupTimelineBookendButtons() {
+        introTimelineButton = if (viewModel.introEnabled) {
+            createTimelineBookendButton(isIntro = true)
+        } else {
+            null
         }
+        outroTimelineButton = if (viewModel.outroEnabled) {
+            createTimelineBookendButton(isIntro = false)
+        } else {
+            null
+        }
+        binding.timelineView.setBookendViews(
+            intro = introTimelineButton,
+            outro = outroTimelineButton,
+        )
+    }
+
+    private fun createTimelineBookendButton(isIntro: Boolean): LinearLayout {
+        val density = resources.displayMetrics.density
+        val pad = (4f * density).roundToInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(pad, pad, pad, pad)
+            setBackgroundResource(R.drawable.vce_bg_choice_card)
+            setOnClickListener { openBookendEditor(isIntro) }
+        }
+        val image = ImageView(this).apply {
+            id = android.R.id.icon
+            layoutParams = LinearLayout.LayoutParams(
+                (46f * density).roundToInt(),
+                (24f * density).roundToInt(),
+            )
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            val radius = 5f * density
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, radius)
+                }
+            }
+            clipToOutline = true
+        }
+        val label = TextView(this).apply {
+            id = android.R.id.text1
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = (2f * density).roundToInt()
+            }
+            gravity = Gravity.CENTER
+            setTextColor(ContextCompat.getColor(context, R.color.vce_white))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        container.addView(image)
+        container.addView(label)
+        return container
+    }
+
+    private fun openBookendEditor(isIntro: Boolean) {
+        if (previewRequestId != null || interactionMode == InteractionMode.EXPORTING) return
+        player?.pause()
+        interactionMode = InteractionMode.IDLE
+        viewModel.updatePlayingOnly(false)
+
+        editingBookendIsIntro = isIntro
+        val currentConfig = if (isIntro) viewModel.introConfiguration else viewModel.outroConfiguration
+        val width = videoMetadata?.displayWidth?.takeIf { it > 0 } ?: 1920
+        val height = videoMetadata?.displayHeight?.takeIf { it > 0 } ?: 1080
+        val intent = VideoBookendEditorActivity.createIntent(
+            context = this,
+            isIntro = isIntro,
+            configuration = currentConfig,
+            outputWidth = width,
+            outputHeight = height,
+        )
+        bookendEditorLauncher.launch(intent)
+    }
+
+    private fun applyBookendChange(isIntro: Boolean, configuration: VideoBookendConfiguration?) {
+        if (isIntro) {
+            viewModel.setIntroConfiguration(configuration)
+        } else {
+            viewModel.setOutroConfiguration(configuration)
+        }
+        runCatching { VideoBookendPreferences.save(this, configuration, isIntro) }
+        PreviewCompositionCache.clear()
+        refreshBookendThumbnailsAndUI()
+    }
+
+    private fun refreshBookendThumbnailsAndUI() {
+        bookendThumbJob?.cancel()
+        val introConfig = viewModel.activeIntroConfiguration
+        val outroConfig = viewModel.activeOutroConfiguration
+        updateTimelineBookendButton(introTimelineButton, isIntro = true, config = introConfig, thumb = null)
+        updateTimelineBookendButton(outroTimelineButton, isIntro = false, config = outroConfig, thumb = null)
+        submitAdapterList(viewModel.selectedCutIndex)
+
+        if (introConfig == null && outroConfig == null) {
+            introCardThumbnail?.let { if (!it.isRecycled) it.recycle() }
+            outroCardThumbnail?.let { if (!it.isRecycled) it.recycle() }
+            introCardThumbnail = null
+            outroCardThumbnail = null
+            return
+        }
+
+        val density = resources.displayMetrics.density
+        val cardW = (80f * density).roundToInt().coerceAtLeast(48)
+        val cardH = (50f * density).roundToInt().coerceAtLeast(28)
+
+        bookendThumbJob = lifecycleScope.launch {
+            val newIntroThumb = introConfig?.let { cfg ->
+                withContext(Dispatchers.Default) {
+                    val renderer = VideoBookendRenderer(cfg, cardW, cardH)
+                    try {
+                        renderer.thumbnail(cfg.duration / 2.0)
+                    } finally {
+                        renderer.release()
+                    }
+                }
+            }
+            val newOutroThumb = outroConfig?.let { cfg ->
+                withContext(Dispatchers.Default) {
+                    val renderer = VideoBookendRenderer(cfg, cardW, cardH)
+                    try {
+                        renderer.thumbnail(cfg.duration / 2.0)
+                    } finally {
+                        renderer.release()
+                    }
+                }
+            }
+            val oldIntro = introCardThumbnail
+            val oldOutro = outroCardThumbnail
+            introCardThumbnail = newIntroThumb
+            outroCardThumbnail = newOutroThumb
+            updateTimelineBookendButton(introTimelineButton, isIntro = true, config = introConfig, thumb = newIntroThumb)
+            updateTimelineBookendButton(outroTimelineButton, isIntro = false, config = outroConfig, thumb = newOutroThumb)
+            submitAdapterList(viewModel.selectedCutIndex)
+            if (oldIntro != null && oldIntro !== newIntroThumb && !oldIntro.isRecycled) oldIntro.recycle()
+            if (oldOutro != null && oldOutro !== newOutroThumb && !oldOutro.isRecycled) oldOutro.recycle()
+        }
+    }
+
+    private fun updateTimelineBookendButton(
+        button: LinearLayout?,
+        isIntro: Boolean,
+        config: VideoBookendConfiguration?,
+        thumb: Bitmap?,
+    ) {
+        if (button == null) return
+        val icon = button.findViewById<ImageView>(android.R.id.icon)
+        val label = button.findViewById<TextView>(android.R.id.text1)
+        if (config == null) {
+            button.setBackgroundResource(R.drawable.vce_bg_choice_card)
+            icon.visibility = View.GONE
+            label.setText(if (isIntro) R.string.vce_bookend_add_intro else R.string.vce_bookend_add_outro)
+        } else {
+            button.setBackgroundResource(R.drawable.vce_bg_bookend_card_configured)
+            label.setText(if (isIntro) R.string.vce_bookend_intro else R.string.vce_bookend_outro)
+            if (thumb != null && !thumb.isRecycled) {
+                icon.visibility = View.VISIBLE
+                icon.setImageBitmap(thumb)
+            } else {
+                icon.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun submitAdapterList(selectedIndex: Int?) {
+        cutAdapter.submitList(
+            cuts = viewModel.cuts,
+            selectedIndex = selectedIndex,
+            introEnabled = viewModel.introEnabled,
+            introConfig = viewModel.activeIntroConfiguration,
+            introThumbnail = introCardThumbnail,
+            outroEnabled = viewModel.outroEnabled,
+            outroConfig = viewModel.activeOutroConfiguration,
+            outroThumbnail = outroCardThumbnail,
+        )
+    }
+
+    private fun setupPlayer() {
+        val exoPlayer = viewModel.getOrCreatePlayer(applicationContext, videoUri)
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (interactionMode != InteractionMode.USER_SCRUBBING) {
+                    interactionMode = if (isPlaying) InteractionMode.PLAYING else InteractionMode.IDLE
+                }
+                viewModel.updatePlayingOnly(isPlaying)
+            }
+        }
+        exoPlayer.addListener(listener)
+        playerListener = listener
         player = exoPlayer
         scrubSeekController = ScrubSeekController(exoPlayer)
         binding.playerView.player = exoPlayer
+
+        val isPlayingNow = exoPlayer.isPlaying || exoPlayer.playWhenReady
+        interactionMode = if (isPlayingNow) InteractionMode.PLAYING else InteractionMode.IDLE
+        viewModel.updatePlaybackTime(
+            currentTimeSec = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0,
+            isPlaying = isPlayingNow,
+        )
     }
 
     private fun setupTimelineCallbacks() {
@@ -469,7 +773,7 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
         timeline.onSelectedCutUpdated = { updatedCut ->
             val index = viewModel.updateSelectedCut(updatedCut)
             if (index != null) {
-                cutAdapter.updateRow(index, updatedCut, selected = true)
+                cutAdapter.updateCutRow(index, updatedCut, selected = true)
             }
         }
         timeline.onInteractionChanged = { interaction ->
@@ -525,6 +829,8 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
             applyVideoAspectRatio(metadata)
             viewModel.initializeIfNeeded(initialCuts, metadata.durationSec)
             binding.timelineView.bindVideo(videoUri, metadata.durationSec)
+            val currentSec = (player?.currentPosition ?: 0L).coerceAtLeast(0L) / 1000.0
+            binding.timelineView.setCurrentTime(currentSec, animated = false)
             syncViewsWithModel(scrollToSelected = false)
         }
     }
@@ -534,11 +840,11 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
         val lp = binding.videoContainer.layoutParams as? ConstraintLayout.LayoutParams ?: return
         lp.dimensionRatio = "${metadata.displayWidth}:${metadata.displayHeight}"
 
-        // Mirror iOS compact portrait cap: video height <= 42% of available screen height.
+        // Compact portrait cap: video height <= 30% of available screen height so more cuts stay visible.
         val isWide = resources.configuration.screenWidthDp >= 700 &&
             resources.configuration.screenWidthDp > resources.configuration.screenHeightDp * 1.15f
         if (!isWide) {
-            val maxHeightPx = (resources.displayMetrics.heightPixels * 0.42f).roundToInt()
+            val maxHeightPx = (resources.displayMetrics.heightPixels * 0.30f).roundToInt()
             lp.matchConstraintMaxHeight = maxHeightPx
         }
         binding.videoContainer.layoutParams = lp
@@ -547,16 +853,18 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
     private fun syncViewsWithModel(scrollToSelected: Boolean) {
         binding.timelineView.cuts = viewModel.cuts
         binding.timelineView.selectedCutIndex = viewModel.selectedCutIndex
-        cutAdapter.submitList(viewModel.cuts, viewModel.selectedCutIndex)
+        submitAdapterList(viewModel.selectedCutIndex)
         if (scrollToSelected) {
-            viewModel.selectedCutIndex?.let { binding.cutsRecyclerView.smoothScrollToPosition(it) }
+            viewModel.selectedCutIndex?.let {
+                binding.cutsRecyclerView.smoothScrollToPosition(cutAdapter.adapterPositionForCut(it))
+            }
         }
     }
 
     private fun synchronizeSelectedRow(index: Int?, scroll: Boolean) {
-        cutAdapter.submitList(viewModel.cuts, index)
+        submitAdapterList(index)
         if (scroll && index != null && index in viewModel.cuts.indices) {
-            binding.cutsRecyclerView.smoothScrollToPosition(index)
+            binding.cutsRecyclerView.smoothScrollToPosition(cutAdapter.adapterPositionForCut(index))
         }
     }
 
@@ -568,17 +876,17 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
         interactionMode = InteractionMode.IDLE
         player?.pause()
         viewModel.updatePlaybackTime(cut.startTime, isPlaying = false)
-        cutAdapter.submitList(viewModel.cuts, index)
+        submitAdapterList(index)
     }
 
     private fun deleteCutAt(index: Int) {
         if (!viewModel.deleteCut(index)) return
         binding.timelineView.cuts = viewModel.cuts
         binding.timelineView.selectedCutIndex = viewModel.selectedCutIndex
-        cutAdapter.removeItemLocally(index)
+        cutAdapter.removeCutLocally(index)
         // Re-number remaining rows cleanly after removal animation.
         binding.cutsRecyclerView.post {
-            cutAdapter.submitList(viewModel.cuts, viewModel.selectedCutIndex)
+            submitAdapterList(viewModel.selectedCutIndex)
         }
     }
 
@@ -642,10 +950,15 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
     }
 
     private fun finishWithExportedFile(exportedFile: File) {
-        val resultIntent = Intent().putExtra(
-            EXTRA_OUTPUT_FILE_PATH,
-            exportedFile.absolutePath,
-        )
+        val resultIntent = Intent().apply {
+            putExtra(EXTRA_OUTPUT_FILE_PATH, exportedFile.absolutePath)
+            viewModel.activeIntroConfiguration?.let { intro ->
+                putExtra(EXTRA_RESULT_INTRO_TOKEN, BookendTransferStore.write(this@VideoCutEditorActivity, intro))
+            }
+            viewModel.activeOutroConfiguration?.let { outro ->
+                putExtra(EXTRA_RESULT_OUTRO_TOKEN, BookendTransferStore.write(this@VideoCutEditorActivity, outro))
+            }
+        }
         setResult(Activity.RESULT_OK, resultIntent)
         finish()
     }
@@ -664,14 +977,33 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
             .show()
     }
 
-    private fun Throwable.localizedDescription(): String =
-        localizedMessage?.takeIf { it.isNotBlank() } ?: javaClass.simpleName
+    private fun Throwable.localizedDescription(): String = when (this) {
+        is VideoCutExporter.ExportException.MissingVideoTrack ->
+            getString(R.string.vce_error_missing_video_track)
+        is VideoCutExporter.ExportException.NoOutputContent ->
+            getString(R.string.vce_error_no_output_content)
+        is VideoMerger.InsufficientDiskSpaceException ->
+            getString(R.string.vce_error_insufficient_disk_space)
+        is VideoMerger.NoValidVideoException ->
+            getString(R.string.vce_error_no_valid_video)
+        is VideoBookendSession.InvalidBookendAudioException ->
+            getString(R.string.vce_error_invalid_bookend_audio)
+        else -> localizedMessage?.takeIf { it.isNotBlank() } ?: javaClass.simpleName
+    }
 
     companion object {
         private const val EXTRA_VIDEO_URI = "extra_video_uri"
         private const val EXTRA_INITIAL_CUTS = "extra_initial_cuts"
         private const val EXTRA_AUTO_SAVE_TO_GALLERY = "extra_auto_save_to_gallery"
+        private const val EXTRA_INTRO_ENABLED = "extra_intro_enabled"
+        private const val EXTRA_OUTRO_ENABLED = "extra_outro_enabled"
+        private const val EXTRA_HAS_INITIAL_INTRO = "extra_has_initial_intro"
+        private const val EXTRA_HAS_INITIAL_OUTRO = "extra_has_initial_outro"
+        private const val EXTRA_INITIAL_INTRO_TOKEN = "extra_initial_intro_token"
+        private const val EXTRA_INITIAL_OUTRO_TOKEN = "extra_initial_outro_token"
         private const val EXTRA_OUTPUT_FILE_PATH = "extra_output_file_path"
+        private const val EXTRA_RESULT_INTRO_TOKEN = "extra_result_intro_token"
+        private const val EXTRA_RESULT_OUTRO_TOKEN = "extra_result_outro_token"
         private const val PLAYBACK_SYNC_INTERVAL_MS = 33L
 
         fun createIntent(
@@ -679,15 +1011,51 @@ class VideoCutEditorActivity : AppCompatActivity(), VideoCutEditorHandlers {
             videoUri: Uri,
             cuts: List<VideoCut> = emptyList(),
             autoSaveToGallery: Boolean = true,
+        ): Intent = createIntent(
+            context = context,
+            input = VideoCutEditorInput(
+                videoUri = videoUri,
+                cuts = cuts,
+                autoSaveToGallery = autoSaveToGallery,
+            ),
+        )
+
+        fun createIntent(
+            context: Context,
+            input: VideoCutEditorInput,
         ): Intent = Intent(context, VideoCutEditorActivity::class.java).apply {
-            putExtra(EXTRA_VIDEO_URI, videoUri)
-            putParcelableArrayListExtra(EXTRA_INITIAL_CUTS, ArrayList(cuts))
-            putExtra(EXTRA_AUTO_SAVE_TO_GALLERY, autoSaveToGallery)
+            putExtra(EXTRA_VIDEO_URI, input.videoUri)
+            putParcelableArrayListExtra(EXTRA_INITIAL_CUTS, ArrayList(input.cuts))
+            putExtra(EXTRA_AUTO_SAVE_TO_GALLERY, input.autoSaveToGallery)
+            putExtra(EXTRA_INTRO_ENABLED, input.introEnabled)
+            putExtra(EXTRA_OUTRO_ENABLED, input.outroEnabled)
+            putExtra(EXTRA_HAS_INITIAL_INTRO, input.hasInitialIntro)
+            putExtra(EXTRA_HAS_INITIAL_OUTRO, input.hasInitialOutro)
+            putExtra(EXTRA_INITIAL_INTRO_TOKEN, input.introTransferToken)
+            putExtra(EXTRA_INITIAL_OUTRO_TOKEN, input.outroTransferToken)
         }
 
         fun parseOutputFile(resultIntent: Intent?): File? {
             val path = resultIntent?.getStringExtra(EXTRA_OUTPUT_FILE_PATH) ?: return null
             return File(path)
+        }
+
+        fun parseEditorResult(context: Context, resultIntent: Intent?): VideoCutEditorResult? {
+            if (resultIntent == null) return null
+            val outputFile = parseOutputFile(resultIntent)
+            val intro = BookendTransferStore.consume(
+                context,
+                resultIntent.getStringExtra(EXTRA_RESULT_INTRO_TOKEN),
+            )
+            val outro = BookendTransferStore.consume(
+                context,
+                resultIntent.getStringExtra(EXTRA_RESULT_OUTRO_TOKEN),
+            )
+            return VideoCutEditorResult(
+                outputFile = outputFile,
+                intro = intro,
+                outro = outro,
+            )
         }
     }
 }

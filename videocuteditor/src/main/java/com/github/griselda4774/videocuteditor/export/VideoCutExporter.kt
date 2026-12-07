@@ -2,6 +2,9 @@ package com.github.griselda4774.videocuteditor.export
 
 import android.content.Context
 import android.net.Uri
+import com.github.griselda4774.videocuteditor.bookend.PreparedBookends
+import com.github.griselda4774.videocuteditor.bookend.VideoBookendSession
+import com.github.griselda4774.videocuteditor.model.VideoBookendConfiguration
 import com.github.griselda4774.videocuteditor.model.VideoCut
 import com.github.griselda4774.videocuteditor.model.VideoTransitionSettings
 import com.github.griselda4774.videocuteditor.storage.AndroidVideoMetadataReader
@@ -23,7 +26,7 @@ import kotlin.math.min
 
 /**
  * Public entry point for exporting selected [VideoCut] ranges into a single MP4 file
- * with optional transitions and audio crossfades.
+ * with optional transitions, audio crossfades, and Intro/Outro title clips.
  */
 class VideoCutExporter(
     context: Context,
@@ -36,6 +39,7 @@ class VideoCutExporter(
     }
 
     private val appContext = context.applicationContext
+    internal val bookendSession = VideoBookendSession(appContext)
     private val merger = VideoMerger(appContext, diskSpaceChecker)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var exportJob: Job? = null
@@ -44,6 +48,11 @@ class VideoCutExporter(
         exportJob?.cancel()
         merger.cancelMerge()
         exportJob = null
+    }
+
+    fun release() {
+        cancel()
+        bookendSession.release()
     }
 
     fun export(
@@ -57,6 +66,8 @@ class VideoCutExporter(
             sourceUri = sourceUri,
             cuts = cuts,
             transitionSettings = VideoTransitionSettings(),
+            intro = null,
+            outro = null,
             outputFile = outputFile,
             onProgress = onProgress,
             onComplete = onComplete,
@@ -67,6 +78,28 @@ class VideoCutExporter(
         sourceUri: Uri,
         cuts: List<VideoCut>,
         transitionSettings: VideoTransitionSettings,
+        outputFile: File,
+        onProgress: (Float) -> Unit,
+        onComplete: (Result<File>) -> Unit,
+    ) {
+        export(
+            sourceUri = sourceUri,
+            cuts = cuts,
+            transitionSettings = transitionSettings,
+            intro = null,
+            outro = null,
+            outputFile = outputFile,
+            onProgress = onProgress,
+            onComplete = onComplete,
+        )
+    }
+
+    fun export(
+        sourceUri: Uri,
+        cuts: List<VideoCut>,
+        transitionSettings: VideoTransitionSettings = VideoTransitionSettings(),
+        intro: VideoBookendConfiguration? = null,
+        outro: VideoBookendConfiguration? = null,
         outputFile: File,
         onProgress: (Float) -> Unit,
         onComplete: (Result<File>) -> Unit,
@@ -84,6 +117,18 @@ class VideoCutExporter(
                     throw ExportException.MissingVideoTrack()
                 }
 
+                val hasBookends = intro != null || outro != null
+                val bookends: PreparedBookends = if (hasBookends) {
+                    bookendSession.prepareBookends(
+                        metadata = metadata,
+                        intro = intro,
+                        outro = outro,
+                        onProgress = { p -> onProgress((p * 0.2f).coerceIn(0f, 0.2f)) },
+                    )
+                } else {
+                    PreparedBookends()
+                }
+
                 val estimatedBytes = estimateOutputBytes(
                     sourceBytes = metadata.fileSizeBytes,
                     sourceDurationSec = metadata.durationSec,
@@ -97,7 +142,11 @@ class VideoCutExporter(
                     outputFile = outputFile,
                     transitionSettings = transitionSettings,
                     estimatedOutputBytes = estimatedBytes,
-                    onProgress = onProgress,
+                    bookends = bookends,
+                    onProgress = { p ->
+                        val mapped = if (hasBookends) 0.2f + p * 0.8f else p
+                        onProgress(mapped.coerceIn(0f, 1f))
+                    },
                 )
 
                 onProgress(1f)

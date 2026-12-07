@@ -1,6 +1,12 @@
 package com.github.griselda4774.videocuteditor.ui
 
+import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.ViewModel
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import com.github.griselda4774.videocuteditor.model.VideoBookendConfiguration
 import com.github.griselda4774.videocuteditor.model.VideoCut
 import com.github.griselda4774.videocuteditor.model.VideoTransition
 import com.github.griselda4774.videocuteditor.model.VideoTransitionSettings
@@ -35,7 +41,94 @@ internal class VideoCutEditorViewModel : ViewModel() {
     var videoDurationSec: Double = 0.0
         private set
 
+    var introEnabled: Boolean = true
+        private set
+
+    var outroEnabled: Boolean = true
+        private set
+
+    var introConfiguration: VideoBookendConfiguration? = null
+        private set
+
+    var outroConfiguration: VideoBookendConfiguration? = null
+        private set
+
     private var initialized = false
+    private var bookendsInitialized = false
+
+    private var retainedPlayer: ExoPlayer? = null
+    private var retainedVideoUri: Uri? = null
+    var savedPlaybackPositionMs: Long = 0L
+        private set
+
+    fun getOrCreatePlayer(context: Context, videoUri: Uri): ExoPlayer {
+        val existing = retainedPlayer
+        if (existing != null && retainedVideoUri == videoUri) {
+            return existing
+        }
+        existing?.release()
+        val created = ExoPlayer.Builder(context.applicationContext).build().apply {
+            setMediaItem(MediaItem.fromUri(videoUri))
+            prepare()
+        }
+        retainedPlayer = created
+        retainedVideoUri = videoUri
+        return created
+    }
+
+    fun releaseHardwareDecoderForBackground() {
+        val active = retainedPlayer ?: return
+        savedPlaybackPositionMs = active.currentPosition.coerceAtLeast(0L)
+        active.pause()
+        if (active.playbackState != Player.STATE_IDLE) {
+            active.stop()
+        }
+    }
+
+    fun restorePlayerAfterBackground() {
+        val active = retainedPlayer ?: return
+        if (active.playbackState == Player.STATE_IDLE) {
+            active.prepare()
+            if (savedPlaybackPositionMs > 0L) {
+                active.seekTo(savedPlaybackPositionMs)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        retainedPlayer?.release()
+        retainedPlayer = null
+        retainedVideoUri = null
+    }
+
+    fun initializeBookendsIfNeeded(
+        introEnabled: Boolean,
+        outroEnabled: Boolean,
+        initialIntro: VideoBookendConfiguration?,
+        initialOutro: VideoBookendConfiguration?,
+    ) {
+        if (bookendsInitialized) return
+        bookendsInitialized = true
+        this.introEnabled = introEnabled
+        this.outroEnabled = outroEnabled
+        this.introConfiguration = initialIntro?.validated()
+        this.outroConfiguration = initialOutro?.validated()
+    }
+
+    fun setIntroConfiguration(configuration: VideoBookendConfiguration?) {
+        introConfiguration = configuration?.validated()
+    }
+
+    fun setOutroConfiguration(configuration: VideoBookendConfiguration?) {
+        outroConfiguration = configuration?.validated()
+    }
+
+    val activeIntroConfiguration: VideoBookendConfiguration?
+        get() = if (introEnabled) introConfiguration else null
+
+    val activeOutroConfiguration: VideoBookendConfiguration?
+        get() = if (outroEnabled) outroConfiguration else null
 
     fun initializeIfNeeded(initialCuts: List<VideoCut>, durationSec: Double) {
         videoDurationSec = durationSec.coerceAtLeast(0.0)
